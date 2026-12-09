@@ -6,3 +6,22 @@ __pycache__
 .mypy_cache
 .venv
 .idea
+
+
+# AI local-only files
+/.codex/local/
+/.agents/local/
+/.codex/config.local.toml
+
+# Local agent instructions
+AGENTS.local.md
+
+# Generated quality reports
+quality-report.json
+integration-report.json
+
+# Coverage reports
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml

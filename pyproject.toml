@@ -54,6 +54,7 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.13"
+files = ["app", "tests", "scripts", "alembic"]
 plugins = ["pydantic.mypy"]
 strict = true
 ignore_missing_imports = true

@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Install Python
+        run: uv python install 3.13
+      - name: Sync locked dependencies
+        run: uv sync --locked
+      - name: Local quality gate
+        run: uv run --locked python scripts/tasks.py check --json-report quality-report.json
+      - name: Upload quality evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-report
+          path: quality-report.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  integration:
+    name: Integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: false
+      - name: Install Python
+        run: uv python install 3.13
+      - name: Sync locked dependencies
+        run: uv sync --locked
+      - name: Integration tests
+        run: uv run --locked python scripts/tasks.py test-integration --json-report integration-report.json
+      - name: Upload integration evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-report
+          path: integration-report.json
+          if-no-files-found: warn
+          retention-days: 14

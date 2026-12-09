@@ -63,20 +63,27 @@ def _wait_amqp(url: str, timeout: float = 90.0) -> None:
 
 
 @pytest.fixture(scope="session")
-def rabbit_url():
+def rabbit_container():
     container = (
         DockerContainer("rabbitmq:4-management-alpine")
-        .with_exposed_ports(5672)
+        .with_exposed_ports(5672, 15672)
         .with_env("RABBITMQ_DEFAULT_USER", "app")
         .with_env("RABBITMQ_DEFAULT_PASS", "app")
     )
     container.start()
     try:
-        url = f"amqp://app:app@{container.get_container_host_ip()}:{container.get_exposed_port(5672)}/"
-        _wait_amqp(url)
-        yield url
+        yield container
     finally:
         container.stop()
+
+
+@pytest.fixture(scope="session")
+def rabbit_url(rabbit_container):
+    host = rabbit_container.get_container_host_ip()
+    port = rabbit_container.get_exposed_port(5672)
+    url = f"amqp://app:app@{host}:{port}/"
+    _wait_amqp(url)
+    return url
 
 
 @pytest_asyncio.fixture
@@ -119,7 +126,7 @@ async def api(session_factory):
 
 
 @pytest_asyncio.fixture
-async def rabbit(rabbit_url, monkeypatch):
+async def rabbit(rabbit_url, rabbit_container, monkeypatch):
 
     parsed = urlparse(rabbit_url)
     monkeypatch.setattr(settings.rabbitmq, "host", parsed.hostname)
@@ -134,8 +141,11 @@ async def rabbit(rabbit_url, monkeypatch):
     # Проверка через Management API (не через aio-pika)
     import httpx
 
-    mgmt_url = f"http://{parsed.hostname}:15672/api/queues/{parsed.path.lstrip('/') or '%2F'}/{RETRY_QUEUE.name}"
-    async with httpx.AsyncClient(auth=(parsed.username, parsed.password)) as client:
+    management_port = rabbit_container.get_exposed_port(15672)
+    mgmt_url = (
+        f"http://{parsed.hostname}:{management_port}/api/queues/{parsed.path.lstrip('/') or '%2F'}/{RETRY_QUEUE.name}"
+    )
+    async with httpx.AsyncClient(auth=(parsed.username, parsed.password), trust_env=False) as client:
         resp = await client.get(mgmt_url)
         if resp.status_code == 200:
             args = resp.json().get("arguments", {})
