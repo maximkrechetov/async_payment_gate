@@ -1,8 +1,8 @@
 # Plan: AI-ready infrastructure stabilization
 
 - Task ID: AI-READY-STABILIZATION
-- Status: Awaiting approval
-- Created / updated: 2026-12-09
+- Status: Completed
+- Created / updated: 2026-12-09 / 2026-12-10
 - Baseline: `master` at `9dc81dcff833a472aba5a8a34b483e9069abaf9c`, with staged, unstaged and untracked infrastructure changes.
 - Related issue / ADR / limitation: final AI-ready audit on 2026-12-09, [known limitations](../../engineering/known-limitations.md), [quality gates](../../development/quality-gates.md), [CI](../../development/ci.md).
 
@@ -13,13 +13,13 @@ Resolve blocking audit findings and demonstrate reproducibility of the AI-ready 
 - [x] AC-1 (M1): reproduce and fix the local gate failures, verify the RabbitMQ Management API mapped port with isolated Testcontainers, and complete independent review.
 - [x] AC-2 (M2): remove mandatory skill cycles, reconcile instructions, commands, docs and role boundaries, and pass independent review and local verification.
 - [x] AC-3 (M3): cover approved validator and pytest evidence gaps with regressions, and exercise Codex skill routing and activation.
-- [ ] AC-4 (M4): verify the full agreed revision from a clean checkout with locked synchronization and successful gates. Exclude local files, secrets and generated reports.
-- [ ] AC-5 (M5): confirm Quality and Integration on the tested revision using CI logs and artifacts. Record merge policy.
-- [ ] AC-6 (M6): reconcile all evidence and risks, then record final acceptance and move this plan to completed/ when closure conditions are met.
+- [x] AC-4 (M4): verify the full agreed revision from a clean checkout with locked synchronization and successful gates. Exclude local files, secrets and generated reports.
+- [x] AC-5 (M5): confirm Quality and Integration on the tested revision using CI logs and artifacts. Record merge policy.
+- [x] AC-6 (M6): reconcile all evidence and risks, then record final acceptance and move this plan to completed/ when closure conditions are met.
 
 ## Scope and non-goals
 
-- In scope: M4.2 preparation of the approved index, independent staged review and this plan update. M1 through M3 and M4.1 are complete. Content corrections outside this plan, commit creation, clean-checkout verification and M5–M6 require separate authorization.
+- In scope: final implementation acceptance and archival in M6.2. M6.3 and M6.4 are administrative follow-up.
 - Out of scope: TD-001, public contracts, application logic, deprecated API cleanup, new dependencies, external brokers, commit, push and deployment.
 - Existing contracts and invariants to preserve: Ruff, mypy, pytest and AI Validation strictness. Use only authorized disposable resources for integration checks. Keep the main agent responsible for orchestration, final evidence, and plan updates.
 
@@ -218,6 +218,109 @@ Compare the staged names with the final allowlist and read the staged diff local
 - The final check found the excluded IDE workspace file present locally and absent from the index. Its fingerprint differs from the previous M4.2 run. This correction did not write the IDE file, and the difference is outside the revision. The excluded ancillary note still matches its previously recorded fingerprint.
 - Proposed commit message remains `Stabilize AI-ready repository infrastructure and quality gates`. The staged candidate is ready for explicit commit approval.
 
+### M4.3 local commit and fresh worktree
+
+- On branch `master`, previous HEAD was `9dc81dcff833a472aba5a8a34b483e9069abaf9c`. Both whitespace checks exited 0, and the staged manifest matched the reviewed 68 additions and four modifications. There were no tracked unstaged changes. The staged stabilization plan matched its working copy, TD-001 retained its approved blob, and the IDE workspace and ancillary note were outside the index.
+- Created one local commit with ordinary hook execution. Commit: `d65ef2650c288dcbac36dae3dc9df95166c820af`. Tree: `c28b12e8950d17360d2d082e35a11a5904425786`. Subject: `Stabilize AI-ready repository infrastructure and quality gates`. Compared all 124 staged modes, blob IDs and paths against the resulting tree. The committed name-status manifest exactly matches M4.2: 68 additions and four modifications. Immediately after commit, `master` was one commit ahead of `origin/master` with only the ancillary note shown as untracked. No push occurred.
+- `git worktree list --porcelain` showed only the source checkout before creation. The preferred path was free. Created `the retained M4 verification worktree` with detached HEAD at the exact commit above. All 124 tracked files were present, Git status was clean, and `.venv`, `.env` and `.idea` were absent before provisioning. No files were copied from the source checkout.
+- Environment: Microsoft Windows 10.0.19045 AMD64, CPython 3.13.18, uv 0.13.7, Docker context `desktop-linux`, Engine 29.9.3. An inherited `VIRTUAL_ENV` was cleared in each verification process. `UV_NO_SYNC`, `UV_PROJECT_ENVIRONMENT`, `CONDA_PREFIX`, Python path/home overrides and uv project, Python and group overrides inspected by the check were absent. No remaining uv, Docker, Testcontainers, PostgreSQL or RabbitMQ overrides were reported by name. Persistent environment variables were untouched.
+- `uv sync --locked` exited 0. uv created a new `.venv` in the detached worktree and installed 63 packages. It fell back from hardlinks to file copies. The executable resolved to `the retained M4 verification worktree/.venv/Scripts/python.exe`. Pre/post hashes of `uv.lock` and `pyproject.toml` matched, and Git showed no changes to either. The existing project virtual environment was not reused.
+- `uv run --locked python scripts/tasks.py doctor --require-docker` exited 0. Python, uv, mypy configuration and Docker passed. `uv run --locked python scripts/tasks.py validate-ai` exited 0 and reported zero issues from the fresh environment. A direct Testcontainers Docker API ping returned True and exited 0 after correcting the initial probe's shell quoting. No service container was started, and test fixture startup remains for M4.4.
+- The final detached HEAD remained at `d65ef2650c288dcbac36dae3dc9df95166c820af`. `git status --short` returned no entries. `git diff --check`, `git diff --exit-code` and `git diff --cached --exit-code` all exited 0. The verification worktree is retained for M4.4.
+- The commit above is the tested revision for provisioning and readiness only. This M4.3 acceptance record is a subsequent unstaged update in the source checkout. It is not part of that commit or the detached worktree.
+
+### M4.4 reproducibility acceptance
+
+- Verified commit `d65ef2650c288dcbac36dae3dc9df95166c820af` and tree `c28b12e8950d17360d2d082e35a11a5904425786` in the clean detached worktree `the retained M4 verification worktree`.
+- Baseline matched M4.3. CPython 3.13.18 resolved to the checkout-local `.venv/Scripts/python.exe`. uv was 0.13.7 and Docker client and engine were 29.9.3 on `desktop-linux`. `UV_NO_SYNC` and `UV_PROJECT_ENVIRONMENT` were absent. The process cleared `VIRTUAL_ENV`. All four required doctor checks passed. M4.3 recorded `uv sync --locked` exit 0 and 63 installed packages in the fresh environment. Both gates used `uv run --locked` in that environment.
+- Local Quality Gate ran from 02:28:32.4504333 to 02:29:37.7768885 UTC on 2026-12-10 (65.326 s), exit 0, seven of seven tasks passed. Unit pytest reported 108 passed, zero skipped, 62 deselected and one warning.
+- Full Quality Gate ran from 02:29:38.0749455 to 02:30:50.4151216 UTC on 2026-12-10 (72.340 s), exit 0, nine of nine tasks passed. Unit pytest reported 108 passed, zero skipped, 62 deselected and one warning. Integration pytest reported 62 passed, zero skipped, 108 deselected and 21 warnings. Warnings cover the deprecated Testcontainers PostgreSQL import and FastAPI ORJSONResponse.
+- Evidence directory: `verification-evidence/d65ef265/20261210T0228323291855Z/`. It contains `local-quality-report.json`, `full-quality-report.json`, both gate output logs, `docker-events.txt` and `verification-summary.txt`. The summary records the exact commands and associates both reports with the commit and tree. Both reports use schema version 1, were created during their respective gate windows and agree with the captured exit codes, task results and test counts. Deselection counts come from pytest output.
+- Docker lifecycle events show startup and destruction of two `postgres:18-alpine` containers, one `rabbitmq:4-management-alpine` container and one `testcontainers/ryuk:0.8.1` container. None of their IDs remained in the Docker inventory. The gates used disposable Testcontainers resources.
+- The final revision and tree matched the baseline. Both Git status checks returned no entries. Whitespace, working tree, index and dependency input diff checks exited 0. Reports were stored outside both working trees.
+- Independent read-only code review confirmed the acceptance evidence. The reviewer found temporary fixture credentials in Docker exec events. The retained artifact was filtered to lifecycle events and a credential-pattern scan returned no matches. The reviewer used the M4.3 provisioning record and checkout-local executable for fresh environment evidence and ran no additional tests.
+- AC-4 and M4 are Completed. Container image tags remain mutable.
+
+### M5.1 publication and M5.2 CI acceptance
+
+- Revalidated M4 evidence at `20261210T0228323291855Z` before publication. Both schema v1 reports exited 0 and showed all seven local and nine full tasks passed. Unit pytest reported 108 passed, zero skipped and 62 deselected. Full integration reported 62 passed, zero skipped and 108 deselected. The verified worktree was clean at the approved SHA and tree. The independent M4 reviewer confirmed acceptance. The retained Docker events were filtered to remove exec events containing temporary fixture credentials. Lifecycle records show two PostgreSQL containers, RabbitMQ and Ryuk started and were destroyed, with no remaining run-owned containers.
+- Verified local `master`, HEAD `d65ef2650c288dcbac36dae3dc9df95166c820af`, tree `c28b12e8950d17360d2d082e35a11a5904425786`, empty staged diff and the approved fetch and push remote. The only tracked local delta was this unstaged plan. TD-001, reports and IDE state had no staged or publishable changes. The existing ancillary note remained untracked.
+- Ran `git push origin d65ef2650c288dcbac36dae3dc9df95166c820af:refs/heads/master`. Exit 0. Remote master fast-forwarded from the immediate parent `9dc81dcff833a472aba5a8a34b483e9069abaf9c`; the approved commit was the only published commit. A subsequent remote query confirmed the approved SHA.
+- Inspected the committed `CI` workflow. It triggers on push, pull request and workflow dispatch. Permissions are `contents: read`. Concurrency groups by workflow and ref and cancels in-progress runs. Both jobs use `ubuntu-24.04`, checkout v4 with credential persistence disabled, setup-uv v6 with caching disabled, `uv python install 3.13` and `uv sync --locked`. Quality runs `uv run --locked python scripts/tasks.py check --json-report quality-report.json`. Integration runs `uv run --locked python scripts/tasks.py test-integration --json-report integration-report.json`. Each uses upload-artifact v4 with always-upload, a missing-file warning and 14-day retention. The workflow contains no deployment steps.
+- [CI run 48458560020](https://github.com/maximkrechetov/async_payment_gate/actions/runs/48458560020), attempt 1, started 2026-12-10 02:41:56 UTC for the push to `master` at the approved SHA. Run and both jobs completed successfully. Both jobs used CPython 3.13.18 and installed 62 packages during successful locked synchronization. Exact uv version was not captured.
+- [Quality job 148852827669](https://github.com/maximkrechetov/async_payment_gate/actions/runs/48458560020/job/148852827669) passed all seven required tasks. Unit pytest reported 108 passed, zero skipped, 62 deselected and one warning.
+- [Integration job 148852827191](https://github.com/maximkrechetov/async_payment_gate/actions/runs/48458560020/job/148852827191) passed all four required tasks including Docker preflight. Integration pytest reported 62 passed, zero skipped, 108 deselected and 21 warnings. Approved fixtures provision disposable PostgreSQL and RabbitMQ using Testcontainers. The retained CI logs lack per-container lifecycle events. Warnings cover the deprecated Testcontainers PostgreSQL import and FastAPI ORJSONResponse.
+- CI evidence directory: `verification-evidence/d65ef265/ci/48458560020-attempt-1/`. It contains `quality-report.json` (artifact 16358859504), `integration-report.json` (artifact 16360376431), GitHub metadata, allowlisted job excerpts and a verification summary. Both artifact IDs match the attempt 1 upload logs and API metadata at the exact approved SHA. Both JSON v1 reports exit 0 and agree with job status, task outcomes and pytest counts. Deselection and warning counts come from job logs. Raw logs and signed download URLs were not retained.
+- Read-only policy inspection confirmed default branch `master`, `protected: false`, no active applicable branch rules and no visible repository or inherited rulesets. The classic protection endpoint returned HTTP 404. PRs and required checks were not enforced by the observed policy. Force push and deletion blocks were not observed; bypass permissions were not verified. Both check names, `Quality` and `Integration`, are available in the successful run.
+- Proposed minimal policy for M5.3: require pull requests and both `Quality` and `Integration` checks from GitHub Actions on `master`, block force pushes and deletion, and leave bypass grants empty unless the maintainer approves an explicit exception. Repository settings were unchanged.
+- Independent read-only code review passed with no actionable findings. It confirmed the common SHA, attempt 1 job and upload IDs, successful locked installation, report and log consistency, zero skips and the empty index. It recorded the lack of retained per-container CI events and exact uv version. No tests were rerun.
+
+### M5.3 merge policy acceptance
+
+- The maintainer approved the minimal policy and authorized its implementation on `master`. Revalidated the saved local and CI reports for commit `d65ef2650c288dcbac36dae3dc9df95166c820af`, CI run `48458560020` attempt 1. Local and Full exited 0 with seven and nine tasks passed, respectively. Local and Full each passed 108 unit tests, and Full also passed 62 integration tests. CI Quality and Integration succeeded with 108 and 62 tests passed, respectively. All four JSON reports use schema v1 and every test run reported zero skips. The CI review had no unresolved findings. No gates were rerun.
+- The authenticated GitHub API confirmed the public repository, default branch `master` at the accepted SHA, administrator access, no applicable rulesets or effective rules, and no existing classic protection. Both accepted status check records came from GitHub Actions app `15368`.
+- Created one active branch ruleset, [Master Quality Gates](https://github.com/maximkrechetov/async_payment_gate/settings/rules/29160455), ID `29160455`, targeting exactly `refs/heads/master`. It requires a pull request with zero human approvals, strict up-to-date `Quality` and `Integration` checks from app `15368`, and blocks force pushes and branch deletion. The bypass list is empty and the authenticated administrator's bypass status is `never`.
+- At 2026-12-10 02:52 UTC, read-only API responses confirmed the active configuration and all four effective rules on `master`. Branch protection is now active and the branch SHA, repository visibility and observed account permissions match the baseline. The only settings mutation was creation of the ruleset.
+- Snapshots are under `verification-evidence/d65ef265/merge-policy/20261210T0252247430680Z/`: `baseline.json`, `creation-response.json`, `ruleset.json`, `effective-master-rules.json` and `verification.json`. Independent read-only review passed with no actionable findings. GitHub returned its default extra approval flag for unattributed changes, which has no effect with zero required approvals. Verification covered API configuration. No pull request, merge, prohibited update or deletion was exercised.
+- M5.3, AC-5 and M5 are Completed. M6 is pending separate authorization for final evidence reconciliation and acceptance.
+
+### M6.1 final acceptance audit
+
+Accepted implementation: `d65ef2650c288dcbac36dae3dc9df95166c820af`, tree `c28b12e8950d17360d2d082e35a11a5904425786`. “Historical workspace” below means the M1–M3 working states based on `9dc81dcff833a472aba5a8a34b483e9069abaf9c`. The plan records their actual outcomes. Per-run immutable tree IDs were not captured.
+
+| Criterion | Requirement and actual result | Evidence and verification method | Tested revision, exceptions and limitations | Final status |
+|---|---|---|---|---|
+| AC-1 | Reproduce and fix local gate failures, verify the RabbitMQ Management API mapped port in isolated Testcontainers, and complete independent review. Initial gate exited 1. Fixed local and full gates exited 0. All four targeted RabbitMQ tests passed with HTTP 200 via the mapped port. Proxy isolation finding resolved. | Verification matrix AC-1 rows. Automated gate and live broker tests plus independent fixture review. | Historical workspace. The reused virtual environment did not prove locked provisioning. M4 independently proved clean provisioning and reran the gates on the accepted SHA. No criterion waiver. | Completed |
+| AC-2 | Remove mandatory skill cycles, align instructions, commands, docs and role boundaries, and pass independent review and local verification. Manual graph classification followed by traversal found 29 required edges and no cycle after fixes. Local gate and validator passed and review findings were resolved. | Skill dependency graph and AC-2 verification rows. Static inspection, automated graph and local checks, independent review. | Historical workspace. Integration was not rerun for that Markdown and role scope. M1 broker evidence remained applicable and M4 tested the accepted commit. Structural validation does not establish runtime routing. | Completed |
+| AC-3 | Cover approved validator and pytest evidence gaps with regressions and exercise skill routing and activation. Final targeted run passed 94 tests. Full gate passed. Discovery found 13 skills and eight role definitions, and one specialized role invocation has a tool trace. RT-01 through RT-04 passed by direct maintainer observation. | M3 validator, pytest and runtime matrices. Automated regressions and probes, independent review, a discovery response and a separate role invocation trace, plus maintainer-observed acceptance. | Historical workspace. Maintainer approved the alternative scenarios and direct observation for manual runtime evidence only. Version and session IDs, independent traces and Git comparisons for those scenarios were not recorded. CLI 0.175.0 belongs to the discovery session. | Completed |
+| AC-4 | Verify the full agreed revision from a clean checkout with locked synchronization and successful gates. Exclude local files, secrets and generated reports. Fresh lock sync installed 63 packages. Both gates passed and the retained detached checkout remains clean. | M4.3/M4.4 summary, JSON, gate output, redacted Docker lifecycle events and independent review. Git, locked provisioning and automated gates. | Accepted implementation SHA and tree. The maintainer approved the unchanged TD-001 language exception for the revision. Docker event filtering removed fixture credentials. Image tags remain mutable. | Completed |
+| AC-5 | Confirm Quality and Integration on the tested revision using CI logs and artifacts, and record merge policy. Both jobs passed. Active ruleset 29160455 was approved, applied and re-read. | CI run 48458560020 attempt 1, both JSONs, upload IDs and log excerpts, M5.3 snapshots, independent reviews and M6.1 authenticated API read. | Accepted implementation SHA. CI uv version and per-container lifecycle traces were not retained. Practical policy use through a real PR is pending M6.3. No criterion waiver. | Completed |
+| AC-6 | Reconcile all evidence and risks, record final acceptance and move the plan to `completed/` when closure conditions are met. Evidence and risks reconciled and independently reviewed in M6.1. Final implementation acceptance is recorded below and the plan is archived in M6.2. | This section, closure proposal and independent M6.1 review. | Accepted implementation is identified above. Documentation commit, final PR head, CI-tested PR merge SHA if distinct, and final master SHA are future administrative evidence. | Completed |
+
+#### Accepted infrastructure inventory
+
+Checked the accepted Git tree against the M4 manifest. The delta is 68 additions and four modifications. The modifications are `.gitignore`, `README.md`, `pyproject.toml` and `tests/conftest.py`. The lockfile and application source are outside that delta. These counts describe the accepted snapshot.
+
+| Group | Accepted contents and consistency |
+|---|---|
+| Instructions and routing | One root and four populated nested AGENTS.md files for migrations, broker, services and tests. Thirteen repository skills and eight specialized role TOMLs match the M2 routing and role inventory. Shared `.codex/config.toml` sets the concurrent-thread limit to three. |
+| Architecture and domain | `docs/index.md`, six architecture files and three domain files. Three numbered ADRs are Observed, with an ADR index and Proposed template. |
+| Development and operations | Six development files, two operations files and the known-limitations register. The CI guide still uses future tense for configuring protection. A proposed M6.2 documentation update addresses this drift. |
+| Plans and workflows | Plan instructions, template, two active plans, both directory placeholders and six workflow files. The TD-001 plan matches its accepted blob. |
+| Automation and hygiene | `scripts/tasks.py`, `scripts/validate_ai.py`, both infrastructure regression modules, the mapped-port broker fixture, the two-job CI workflow and Git ignore policy. No tracked ignored entries were reported. Local IDE state, reports and the pre-existing ancillary note are outside the accepted tree. The ignore policy does not cover every arbitrary report or local secret filename. |
+
+#### Reconciled local and CI evidence
+
+All four JSON reports have schema v1, overall exit 0 and all required tasks passed. Counts below are per execution. Deselections are from captured pytest output.
+
+| Execution | Required tasks | Unit passed | Integration passed | Skipped | Deselected |
+|---|---:|---:|---:|---:|---|
+| Local | 7/7 | 108 | — | 0 | 62 |
+| Full | 9/9 | 108 | 62 | 0 | 62 unit, 108 integration |
+| CI Quality | 7/7 | 108 | — | 0 | 62 |
+| CI Integration | 4/4 | — | 62 | 0 | 108 |
+
+Evidence root is `verification-evidence/d65ef265/`. Local reports and summary are in `20261210T0228323291855Z/`. CI reports, log excerpts and run metadata are in `ci/48458560020-attempt-1/`. The summaries and CI metadata bind both evidence sets to the accepted SHA. Local Docker evidence retains filtered lifecycle rows for four started and destroyed containers, with credential-bearing exec rows removed. CI excerpts are allowlisted. No tests were rerun.
+
+At 2026-12-10 03:01:44 UTC, authenticated GitHub GETs confirmed repository identity, default `master` at the accepted SHA, `protected: true` and active ruleset `29160455` as the source of all four effective branch rules. The rules require a PR with zero human approvals and strict up-to-date `Quality` and `Integration` from GitHub Actions app `15368`, block force pushes and deletion, and have an empty bypass list. This was configuration verification. Practical policy use with the documentation PR is planned for M6.3. No settings were changed.
+
+#### Technical debt and residual risks
+
+- Known application defects and behavior gaps: TD-001 concurrency, TD-002 stranded webhook, TD-009 confirmed backoff overflow with batch impact still to be tested, TD-011 unsafe error persistence and logging, TD-013 missing response and total-duration caps, and TD-014 permanent/transient retry classification. TD-001 remains in its existing active plan with no edits.
+- Potential defects and deployment-dependent exposure: TD-003 webhook destination controls, TD-008 unroutable publication with an unverified broker outcome, TD-010 signing fallback and TD-012 plaintext webhook transport. No new production assumptions were made.
+- Accepted current contract: TD-004 replays the existing payment for a changed valid body. Deferred engineering work: TD-005 broker retry classification and ACK verification, and TD-006 unbounded outbox retry. TD-007 documentation drift was resolved in M2. The [register](../../engineering/known-limitations.md) remains authoritative.
+- Infrastructure limitations: maintainer-observed runtime acceptance with missing session metadata, mutable Docker image and Actions tags, redacted Docker evidence, Observed ADR rationale, and unexercised PR enforcement. Production readiness is outside this scope. No TD implementation or new TD registration is proposed.
+
+#### M6.1 independent review and closure proposal at audit time
+
+The independent code-reviewer confirmed AC-1 through AC-5, exact revision identity, scope and evidence consistency, the recorded exceptions, the clean verification checkout and unchanged TD-001. No unresolved stabilization blocker was found. The reviewer highlighted the archival sequencing dependency and the CI guide's stale setup wording. AC-6 was still open at the end of M6.1. The Closure section records the M6.2 decision.
+
+- Proposed branch `docs/ai-ready-stabilization-closure`, from the accepted master SHA. Proposed commit message `Document AI-ready stabilization acceptance`.
+- Proposed manifest: this plan's approved acceptance and disposition text, the move to `docs/plans/completed/2026-12-09-ai-ready-stabilization.md` once the lifecycle criteria are met, any verified inbound link updates, and a narrow `docs/development/ci.md` policy wording update if included in the approved scope. The accepted tree has no inbound Markdown reference to the stabilization filename outside its own historical command example. Preserve TD-001 and both placeholders.
+- M6.2, after approval: recheck master and the unstaged record, approve the closure manifest and archival sequencing, create the documentation branch, validate links and plan structure, and prepare a documentation-only commit. Record implementation acceptance, evidence references, exceptions and risk dispositions before publication. Move the plan only after its actual acceptance conditions are met. If successful PR checks or post-merge CI are prerequisites to archival, keep the plan active until they pass and obtain approval for the necessary follow-up. A single pre-merge commit cannot record future checks as passed.
+- M6.3, after separate publication and PR approval: push the documentation branch, open a real PR to `master`, record documentation commit and PR head SHAs separately, and verify successful Quality and Integration on the PR's actual tested revision. If GitHub tests a synthetic merge commit, record that SHA as well. Check strict merge readiness against the current base. Any head or base change requires fresh readiness evidence. Merge requires separate maintainer approval.
+- M6.4, after authorized merge: query final master SHA and verify its own CI results. Record PR URL, final PR head and tested revision, merge outcome, final master SHA, run and attempt, required jobs and artifacts in a post-merge evidence record outside Git. An external record avoids a new documentation commit solely to record the SHA and CI of its predecessor. Preserve evidence and remove the verification worktree only after separate authorization.
+
 ## Proposed approach and decisions
 
 Keep verification obligations in the relevant skills and workflow gates. Integration-testing returns actual evidence to the main agent. Broker analysis flags payment impacts for the main agent to coordinate. Role TOML retains its common guard clauses because Codex loads each role separately. The architect references planning and analysis steps only. The main agent assigns one writer per file when backend, database and messaging roles overlap.
@@ -238,7 +341,13 @@ The README is an English quick start and contract summary. Detailed architecture
 | M4.1 read-only revision audit and stabilization plan update | Approved | Maintainer authorized M4.1 only |
 | M4.2 manifest and staging | Approved | Maintainer approved the manifest, unchanged TD-001 as a language exception, exclusion of the ancillary note and index-only IDE removal, populated instructions and shared Codex config. Locked inputs remain unchanged. |
 | M4.2 document whitespace correction | Approved | Maintainer authorized only the 19 reported EOF corrections, their re-staging and this plan update. |
-| Commit, clean-checkout verification and M5–M6 | Pending | Separate permission required for subsequent operations |
+| M4.3 local commit, detached worktree, locked sync and readiness | Approved | Maintainer authorized exactly one commit and the separate disposable verification environment. |
+| M4.4 reproducibility acceptance | Approved | Maintainer authorized both gates, isolated Testcontainers, image cache and pulls, external evidence, independent review and the unstaged plan update. |
+| M5.1–M5.2 | Approved | Maintainer authorized one exact-SHA fast-forward push, CI evidence collection, independent review, read-only policy inspection and this unstaged plan update. |
+| M5.3 | Approved | Maintainer authorized the minimum branch protection policy on master. |
+| M6.1 | Approved | Maintainer authorized the audit, independent read-only review and unstaged plan update. |
+| M6.2 | Approved | Maintainer authorized archival when eligible, a minimal CI guide update and one local documentation-only commit. |
+| M6.3–M6.4 | Pending | Publication, pull request, merge and cleanup require separate authorization. |
 
 ## Execution milestones
 
@@ -247,9 +356,9 @@ The README is an English quick start and contract summary. Detailed architecture
 | M1 | Quality Gate stabilization | Main agent, runner, validator, tests, README format and plan. Independent reviewer read the implementation. | None | Completed |
 | M2 | Skills and documentation consistency | Main agent, scoped instructions, documentation and this plan. Independent reviewer read the changes. | M1 | Completed |
 | M3 | Infrastructure verification | Main agent, validator, runner and targeted tests. Independent reviewer reads the changes. | M2 | Completed |
-| M4 | Clean checkout verification | Main agent, agreed revision and isolated environment | M3 | M4.1 and M4.2 Completed. Awaiting commit approval. AC-4 remains open. |
-| M5 | CI acceptance | Main agent verifies evidence. Maintainer owns merge policy. | M4 | Pending |
-| M6 | Final acceptance | Main agent updates the plan. Maintainer owns exceptions. | M5 | Pending |
+| M4 | Clean checkout verification | Main agent, agreed revision and isolated environment | M3 | Completed. AC-4 accepted on the approved revision. |
+| M5 | CI acceptance | Main agent verifies evidence. Maintainer owns merge policy. | M4 | Completed. CI and effective merge policy accepted. |
+| M6 | Final acceptance | Main agent updates the plan. Maintainer owns exceptions. | M5 | M6.1 and M6.2 complete implementation acceptance. M6.3–M6.4 remain administrative follow-up. |
 
 ## Verification matrix
 
@@ -293,7 +402,14 @@ The README is an English quick start and contract summary. Detailed architecture
 | AC-4, M4.2 structural validation | `uv run --locked python scripts/tasks.py validate-ai` | Passed | Exit 0, zero issues, Python 3.13.18. The initial sandbox attempt could not open the uv cache lock and the authorized retry passed. This check ran in the working tree. |
 | AC-4, M4.2 EOF correction and independent re-review | Original and corrected staged blobs, manifest comparison and both whitespace commands | Passed | All 19 staged deltas remove one final LF each. No other reviewed blobs changed before the plan update. Both whitespace checks exited 0, including after the plan was staged. |
 | AC-4, M4.2 final working-tree structural validation | `uv run --locked python scripts/tasks.py validate-ai` | Passed | Exit 0, zero issues, Python 3.13.18. This run used the current working tree and existing environment. |
-| AC-4 clean verification and AC-5–AC-6 | Milestone-specific evidence | Not run | Future authorized sessions. |
+| AC-4, M4.3 commit integrity | Pre-commit whitespace and staged/commit tree comparison | Passed | Both whitespace checks exited 0. All staged modes, blobs and paths match commit `d65ef2650c288dcbac36dae3dc9df95166c820af`. |
+| AC-4, M4.3 locked provisioning | `uv sync --locked` | Passed | Exit 0, 63 packages installed in a fresh checkout-local `.venv`, with `UV_NO_SYNC` unset and dependency inputs unchanged. |
+| AC-4, M4.3 environment readiness | `uv run --locked python scripts/tasks.py doctor --require-docker`, `uv run --locked python scripts/tasks.py validate-ai`, Testcontainers Docker API ping | Passed | Doctor and validator exited 0. All four doctor checks passed, validator found zero issues, and the Docker API ping returned True. |
+| AC-4, M4.3 checkout integrity | `git rev-parse HEAD`, `git status --short`, `git diff --check`, `git diff --exit-code`, `git diff --cached --exit-code` | Passed | Exact SHA, detached HEAD, clean Git status and zero exit codes. |
+| AC-4, M4.4 quality gates and independent review | Locked Local and Full Quality Gates, JSON v1, Docker events and final Git checks | Passed | Local 7/7, Full 9/9, zero skips. Independent acceptance supported after Docker evidence sanitization. |
+| AC-5, M5.1–M5.2 | Exact-SHA publication, CI run 48458560020 attempt 1 and independent review | Passed | Quality and Integration succeeded. JSON reports and logs agree. Zero skips. |
+| AC-5, M5.3 | Read-only checks of ruleset and effective branch rules, independent review | Passed | Active ruleset 29160455 enforces the approved policy on master. |
+| AC-6, M6.1 | Final reconciliation, read-only configuration verification and independent review | Passed | Audit complete. Final acceptance and archival recorded in M6.2. |
 
 ## Risks and open questions
 
@@ -316,17 +432,26 @@ The structural validator does not establish Codex routing, approval validity or 
 - 2026-12-09. Completed M4.1 by reconciling HEAD, index and working-tree contents, inspecting revision hygiene, and preparing the manifest and exact-revision verification procedure. Awaiting the maintainer's manifest and layer-specific authorizations.
 - 2026-12-09. The maintainer approved the M4.2 staging scope and unchanged TD-001 language exception. Prepared and independently reviewed the index. The staged whitespace check found 19 pre-existing EOF blank lines in the newly staged documents. M4.2 is blocked pending permission to correct them. Staged this plan update.
 - 2026-12-09. Applied the approved one-LF correction to each of the 19 flagged files and re-staged them by explicit paths. Independent re-review confirmed byte-level scope, a clean staged check and the unchanged approved manifest. Completed M4.2 and staged the final plan. Commit approval is pending.
+- 2026-12-09. Completed M4.3. Created the approved local commit, verified its tree against the index, provisioned a new environment in the retained detached worktree, and passed readiness and checkout-integrity checks. Recorded the outcome in the source checkout only.
+- 2026-12-10. Completed M4.4. Both locked gates passed in the retained worktree. Independent review confirmed AC-4 after Docker evidence sanitization. Recorded M4 closure in the source checkout.
+- 2026-12-10. Completed M5.1 and M5.2. Published the approved revision, validated CI evidence and recorded the current and proposed merge policy.
+- 2026-12-10. Completed M5.3, AC-5 and M5 after verifying the active branch ruleset and receiving independent review.
+- 2026-12-10. Completed M6.1. Reconciled AC-1 through AC-5, re-read active merge policy and prepared the closure manifest and sequencing.
+- 2026-12-10. Completed M6.2. Recorded final implementation acceptance, archived this plan and updated the CI guide. Independent review confirmed eligibility and identified historical wording that was clarified before commit.
 
 ## Handoff
 
-- Last completed milestone: M3, Infrastructure verification.
-- Current working tree / relevant changes: all 72 approved paths are staged, including this plan. The IDE workspace file remains ignored and local. The ancillary integration note remains untracked.
-- Next action: wait for explicit approval to commit the reviewed index with the agreed message.
-- Pending approvals / blockers: M4.2 has no remaining verification blockers. Commit creation and isolated verification require authorization. AC-4 remains open pending clean-checkout verification on the agreed SHA.
-- M4 HEAD: `9dc81dcff833a472aba5a8a34b483e9069abaf9c` lacks the full infrastructure.
-- M4 index: the five instructions have current populated blobs, IDE state is excluded, and the required infrastructure is staged against the old HEAD. The staged whitespace check passes.
-- M4 reproducibility: use a clean checkout of the agreed Git revision and a fresh environment with UV_NO_SYNC unset. Run `uv sync --locked`, then rerun the local and Full Quality Gates with authorized isolated resources. Record the tested revision and actual results.
+- Last completed acceptance step: M6.2, Documentation Closure.
+- Documentation branch: `docs/ai-ready-stabilization-closure`. Preserve the detached verification worktree and external evidence.
+- Next action after separate authorization: publish the documentation branch and open a pull request to `master`. Verify Quality and Integration on the actual PR-tested revision and confirm strict merge readiness before seeking merge approval.
+- After an authorized merge, record the final master SHA and its own CI evidence externally. Worktree removal requires separate approval.
 
 ## Closure
 
-M3 is complete and AC-3 is accepted. The overall plan remains open for AC-4 through AC-6 and disposition of remaining risks.
+Final implementation acceptance is recorded for commit `d65ef2650c288dcbac36dae3dc9df95166c820af` and tree `c28b12e8950d17360d2d082e35a11a5904425786`. AC-1 through AC-6 are complete. The M6.1 audit reconciled the evidence and risks, and independent review found no unresolved stabilization blocker. The maintainer authorized M6.2 archival after these conditions were confirmed.
+
+The four accepted JSON v1 reports have exit 0 and zero skipped tests. Local passed 7/7 tasks and 108 unit tests. Full passed 9/9 tasks, 108 unit tests and 62 integration tests. CI Quality passed 7/7 tasks and 108 unit tests. CI Integration passed 4/4 tasks and 62 integration tests. These results belong to the implementation SHA and [CI run 48458560020, attempt 1](https://github.com/maximkrechetov/async_payment_gate/actions/runs/48458560020).
+
+The acceptance matrix records the maintainer-observed runtime exception and its missing session metadata, and the unchanged TD-001 language exception. The retained Docker lifecycle evidence was filtered to remove credential-bearing exec events. The TD register and residual risks above remain applicable. Production readiness is outside this acceptance.
+
+The plan is archived and the CI guide records the effective merge policy. Publication, the practical protected-PR check, merge, final master CI verification and cleanup are pending administrative follow-up. Keep the documentation commit SHA, PR head and tested SHA, final master SHA and subsequent CI results in external closure evidence.
