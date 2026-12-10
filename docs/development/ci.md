@@ -15,7 +15,9 @@ Inspect job logs and download the separate JSON artifacts from the workflow run.
 
 ## Merge policy
 
-After the first run, configure a branch ruleset or branch protection for the actual default branch and require both observed status checks (Quality and Integration). Do not assume the workflow alone prevents merging. Repository administrators must approve and configure this policy. Do not bypass failed checks or treat cancelled jobs as successful evidence.
+The active [Master Quality Gates ruleset](https://github.com/maximkrechetov/async_payment_gate/rules/29160455) applies to the default branch, `master`. It requires a pull request with zero required human approvals, plus passing `Quality` and `Integration` checks from GitHub Actions (App ID `15368`). The branch must be up to date before merging. The ruleset blocks force pushes and branch deletion and has an empty bypass list.
+
+The GitHub API confirmed the active configuration and effective branch rules. Practical verification through the stabilization closure pull request is pending. Commit, push, merge and deployment require explicit maintainer approval.
 
 ## Troubleshooting
 
