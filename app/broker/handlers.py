@@ -1,40 +1,126 @@
 import logging
+from asyncio import sleep
+from collections.abc import Mapping
 from typing import Annotated
 
-from faststream import Depends
-from faststream.rabbit import RabbitRouter
+from faststream import AckPolicy, Depends
+from faststream.exceptions import RejectMessage
+from faststream.rabbit import Channel, RabbitMessage, RabbitRouter
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.broker.core import broker
-from app.broker.publisher import PaymentEventPublisher
+from app.broker.publisher import (
+    INFRA_RETRY_DELAYS,
+    INFRA_RETRY_HEADER,
+    PaymentEventPublisher,
+    RetryPublicationError,
+)
 from app.broker.topology import PAYMENTS_EXCHANGE, PAYMENTS_NEW_QUEUE
 from app.core.config import settings
-from app.db.session import get_session
+from app.core.exceptions import GatewayUnavailable
+from app.core.retry import exponential_delay
+from app.db.session import get_consumer_session
 from app.schemas.events import PaymentCreatedEvent
 from app.services.gateway import get_gateway
-from app.services.processing import PaymentProcessor
+from app.services.processing import InvalidPaymentAttempt, PaymentProcessor
 from app.services.webhook import get_webhook_notifier
 
 logger = logging.getLogger(__name__)
 router = RabbitRouter()
-publisher = PaymentEventPublisher(broker)
+publisher = PaymentEventPublisher(settings.rabbitmq.url)
 
 
-@router.subscriber(PAYMENTS_NEW_QUEUE, exchange=PAYMENTS_EXCHANGE)
+def _read_infra_count(headers: Mapping[str, object]) -> int:
+    if any(key.startswith("payment-infra-retry-v") and key != INFRA_RETRY_HEADER for key in headers):
+        raise ValueError("Unsupported infrastructure retry header version")
+    count = headers.get(INFRA_RETRY_HEADER, 0)
+    if type(count) is not int or not 0 <= count <= len(INFRA_RETRY_DELAYS):
+        raise ValueError("Invalid infrastructure retry counter")
+    return count
+
+
+async def _retry_with_fallback(event: PaymentCreatedEvent, count: int, *, gateway_retry: bool) -> None:
+    if not gateway_retry and count == len(INFRA_RETRY_DELAYS):
+        logger.error("Payment %s: infrastructure retry budget exhausted (attempt=%d)", event.payment_id, event.attempt)
+        raise RejectMessage(requeue=False)
+
+    retry = event
+    gateway_delay = 0.0
+    if gateway_retry:
+        retry = event.model_copy(update={"attempt": event.attempt + 1})
+        gateway_delay = exponential_delay(event.attempt, settings.retry.base_delay)
+    publication_count = 0 if gateway_retry else count + 1
+    initial_delay = gateway_delay if gateway_retry else INFRA_RETRY_DELAYS[count]
+    try:
+        await publisher.publish_retry(retry, count=publication_count, delay=initial_delay)
+        return
+    except RetryPublicationError:
+        logger.warning("Payment %s: retry routing failed or uncertain (attempt=%d)", event.payment_id, event.attempt)
+
+    for slot in range(count, len(INFRA_RETRY_DELAYS)):
+        await sleep(INFRA_RETRY_DELAYS[slot])
+        try:
+            await publisher.publish_retry(
+                retry,
+                count=0 if gateway_retry else slot + 1,
+                delay=gateway_delay,
+            )
+            return
+        except RetryPublicationError:
+            logger.warning(
+                "Payment %s: retry publication fallback failed (attempt=%d, slot=%d)",
+                event.payment_id,
+                event.attempt,
+                slot + 1,
+            )
+
+    logger.error("Payment %s: retry publication fallback exhausted (attempt=%d)", event.payment_id, event.attempt)
+    raise RejectMessage(requeue=False)
+
+
+@router.subscriber(
+    PAYMENTS_NEW_QUEUE,
+    exchange=PAYMENTS_EXCHANGE,
+    channel=Channel(prefetch_count=5),
+    ack_policy=AckPolicy.REJECT_ON_ERROR,
+)
 async def handle_payment_created(
     event: PaymentCreatedEvent,
-    session: Annotated[AsyncSession, Depends(get_session)],
+    session: Annotated[AsyncSession, Depends(get_consumer_session)],
+    message: RabbitMessage,
 ) -> None:
+    try:
+        count = _read_infra_count(message.headers)
+    except ValueError as exc:
+        logger.warning("Payment %s: %s", event.payment_id, exc)
+        raise RejectMessage(requeue=False) from exc
+
     processor = PaymentProcessor(session, get_gateway(), get_webhook_notifier())
     try:
-        await processor.handle(event)
-    except Exception as exc:
-        if event.attempt < settings.retry.max_attempts:
-            await publisher.schedule_retry(event)
-            return
-
-        logger.error(
-            f"Payment {event.payment_id}: all {settings.retry.max_attempts} attempts failed. Reason: {exc}",
+        terminal_gateway_failure = await processor.handle(event)
+    except InvalidPaymentAttempt as exc:
+        logger.warning("Payment %s: invalid logical attempt (%d)", event.payment_id, event.attempt)
+        raise RejectMessage(requeue=False) from exc
+    except GatewayUnavailable:
+        await _retry_with_fallback(event, count, gateway_retry=True)
+    except (SQLAlchemyError, OSError) as exc:
+        logger.warning(
+            "Payment %s: infrastructure failure (attempt=%d, type=%s)",
+            event.payment_id,
+            event.attempt,
+            type(exc).__name__,
         )
-        await processor.mark_technical_failure(event, exc)
-        raise
+        await _retry_with_fallback(event, count, gateway_retry=False)
+    except Exception as exc:
+        logger.error(
+            "Payment %s: unexpected processing failure (attempt=%d, type=%s)",
+            event.payment_id,
+            event.attempt,
+            type(exc).__name__,
+        )
+        raise RejectMessage(requeue=False) from exc
+    else:
+        if not terminal_gateway_failure:
+            return
+        logger.error("Payment %s: final gateway attempt failed (attempt=%d)", event.payment_id, event.attempt)
+        raise RejectMessage(requeue=False)

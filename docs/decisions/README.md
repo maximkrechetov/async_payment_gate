@@ -1,8 +1,9 @@
 # Architecture decision records
 
-Records below are retrospective observations of existing design, not proof of original rationale or maintainer approval. Status `Observed — rationale inferred, pending confirmation` distinguishes them from accepted decisions. New decisions should use the template, start Proposed and become Accepted only after approval. Keep superseded records and link replacements.
+Status `Observed — rationale inferred, pending confirmation` identifies historical observations. Status `Accepted` records approved decisions. New decisions use the template, start Proposed and become Accepted after approval. Keep superseded records and link replacements.
 
 - [ADR-0001: Transactional outbox](ADR-0001-transactional-outbox.md)
 - [ADR-0002: RabbitMQ retry topology](ADR-0002-rabbitmq-retry.md)
 - [ADR-0003: Separate webhook outcome](ADR-0003-webhook-outcome.md)
+- [ADR-0004: Serialize payment processing in PostgreSQL](ADR-0004-payment-concurrency.md) (Accepted)
 - [ADR template](ADR-TEMPLATE.md)
