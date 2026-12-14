@@ -4,7 +4,7 @@ Severity reflects potential production impact. Entries describe known limitation
 
 | ID | Risk | Evidence / direction to investigate |
 |---|---|---|
-| TD-001 | High: concurrent gateway calls and conflicting final outcomes | `app/services/processing.py`: pending check without atomic claim and technical finalization without an attempt guard. See the [active plan](../plans/active/2026-12-07-td-001-payment-concurrency.md). |
+| TD-001 | Resolved in scope on 2026-12-14 | A PostgreSQL row lock serializes emulator calls through payment finalization while the transaction remains healthy. Transaction loss can lead to another call or overlap. Sequential same-attempt redelivery, the fallback counter reset window and the DLQ durability gap remain accepted. The latency target was verified for the isolated healthy profile. Provider idempotency remains outside scope. See the [completed plan and rollout requirements](../plans/completed/2026-12-07-td-001-payment-concurrency.md). |
 | TD-002 | High: stranded webhook | Same file: payment commit before delivery, terminal skip, no webhook on exhausted technical failure; investigate durable delivery |
 | TD-003 | High: SSRF exposure if untrusted callers | `app/schemas/payments.py`, `app/services/webhook.py`: URL syntax only; assess egress policy and destination validation |
 | TD-004 | Contract decision | `app/services/payments.py`: changed valid body replays existing key; preserve unless explicitly changed |

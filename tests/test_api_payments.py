@@ -419,7 +419,8 @@ async def test_idempotent_replay_canonical_body(api_client, api_session, auth_he
     assert await counts(api_session) == (1, 1)
 
 
-async def test_replay_returns_current_status(api_client, api_session, auth_headers):
+@pytest.mark.parametrize("changed_body", [False, True])
+async def test_replay_returns_current_status(api_client, api_session, auth_headers, changed_body):
     key = "status-replay"
 
     created = await create_payment(api_client, auth_headers, key=key)
@@ -437,7 +438,8 @@ async def test_replay_returns_current_status(api_client, api_session, auth_heade
     )
     await api_session.commit()
 
-    replay = await create_payment(api_client, auth_headers, key=key)
+    changes = {"amount": "250.00", "currency": "USD", "description": "different valid request"} if changed_body else {}
+    replay = await create_payment(api_client, auth_headers, key=key, **changes)
     assert replay.status_code == 202
     assert replay.json()["payment_id"] == str(payment_id)
     assert replay.json()["status"] == "succeeded"
@@ -448,6 +450,9 @@ async def test_replay_returns_current_status(api_client, api_session, auth_heade
     assert detail.json()["status"] == "succeeded"
     assert detail.json()["processed_at"] is not None
     assert detail.json()["webhook_status"] == "delivered"
+    assert detail.json()["amount"] == valid_body()["amount"]
+    assert detail.json()["currency"] == valid_body()["currency"]
+    assert await counts(api_session) == (1, 1)
 
 
 async def test_concurrent_same_key_creates_one_payment(api_client, api_session, auth_headers):

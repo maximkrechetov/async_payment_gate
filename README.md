@@ -162,12 +162,14 @@ A `2xx` response completes delivery. Network errors or non-`2xx` responses can t
 `POST /api/v1/payments` writes the payment and outbox event in one transaction. The relay locks eligible rows with `FOR UPDATE SKIP LOCKED`, publishes persistent messages and marks rows as published. An interruption between publication and commit can cause duplicate delivery. Events accumulate in the outbox during a broker outage and the relay retries publication.
 
 - **HTTP.** A database uniqueness constraint protects `idempotency_key`. The service handles concurrent creation through `IntegrityError` and returns the original payment with its current status.
-- **Consumer.** A delivery that reads a terminal payment skips processing. Concurrent deliveries can both read `pending`, call the emulator, send a webhook and compete to write the terminal state ([TD-001](docs/engineering/known-limitations.md)).
+- **Consumer.** A PostgreSQL row lock serializes processing for a payment through the emulator call and outcome commit. A terminal delivery skips processing. Loss of the transaction can allow another emulator call, including overlap if the previous call is still running. See [TD-001](docs/engineering/known-limitations.md).
 - A crash after payment commit and before webhook delivery can leave the webhook `pending`. Terminal payment redelivery skips processing (TD-002).
+
+For rollout and rollback, stop accepting deliveries with the outgoing consumer version and drain its active handlers before starting the replacement version. See [ADR-0004](docs/decisions/ADR-0004-payment-concurrency.md) for accepted recovery limits and the isolated load profile.
 
 ### Retry and DLQ
 
-A technical processing failure schedules retries within the configured attempt limit. Defaults are three total attempts and delays of 2s and 4s (`RETRY_MAX_ATTEMPTS`, `RETRY_BASE_DELAY`). On exhaustion the handler attempts to mark the payment failed and raises the exception. The topology routes messages rejected without requeue to `payments.dlq`. See [messaging](docs/architecture/messaging.md) for exchange and queue names and the distinction between topology, handler logic and runtime acknowledgement.
+An expected gateway outage can advance the logical attempt. Defaults are three logical attempts and delays of 2s and 4s (`RETRY_MAX_ATTEMPTS`, `RETRY_BASE_DELAY`). A pending payment can repeat the same number on redelivery. The last gateway outage commits `failed` before rejection. Infrastructure failures preserve the logical attempt and have three additional retries per delivery branch, with minimum delays of 2s, 4s and 8s. Exhaustion rejects the delivery and leaves the payment outcome intact. See [messaging](docs/architecture/messaging.md) for confirmation and DLQ limits.
 
 A business decline stores a terminal `failed` outcome and triggers a webhook without scheduling an application-level payment retry. The emulator defaults to a 2–5 second delay and a 10% business decline rate.
 
@@ -177,7 +179,7 @@ A business decline stores a terminal `failed` outcome and triggers a webhook wit
 |---|---|---|
 | Success | `"metadata":{"force":"succeed"}` | `succeeded`, webhook attempted |
 | Gateway decline | `"metadata":{"force":"decline"}` | `failed`, webhook attempted |
-| Technical failure | `"metadata":{"force":"crash"}` | Three attempts with default delays of 2s and 4s, then the handler raises |
+| Technical failure | `"metadata":{"force":"crash"}` | Three logical attempts with default delays of 2s and 4s, then `failed` and rejection to DLQ |
 | Webhook retries | `"webhook_url":"http://webhook:9000/flaky"` | 500 → 500 → 200 for a new payment ID, `webhook_attempts=3` |
 | Unavailable webhook | `"webhook_url":"http://webhook:9000/fail"` | Payment processed, `webhook_status=failed` |
 | Broker offline | `docker compose stop rabbitmq` | API returns 202 and the outbox accumulates events |

@@ -1,8 +1,12 @@
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import cast
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from faststream.exceptions import RejectMessage
+from faststream.rabbit import RabbitMessage
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -57,38 +61,68 @@ async def test_idempotency_key_required(bare_client: AsyncClient) -> None:
     assert resp.status_code == 422
 
 
-class _Boom:
-    def __init__(self) -> None:
-        self.marked = False
-
-    async def handle(self, event):
-        raise RuntimeError("technical failure")
-
-    async def mark_technical_failure(self, event, exc):
-        self.marked = True
-
-
-@pytest.mark.parametrize(("attempt", "should_retry"), [(1, True), (2, True), (3, False)])
-async def test_handler_retry_policy(monkeypatch, attempt: int, should_retry: bool) -> None:
+@pytest.mark.parametrize(
+    ("outcome", "metadata", "fail_publishes", "expected", "reject"),
+    [
+        ("ok", {}, 0, [], False),
+        ("last_gateway", {}, 0, [], True),
+        ("gateway", {"payment-infra-retry-v1": 2}, 0, [(2, 0, 2.0)], False),
+        ("gateway", {"payment-infra-retry-v1": 2}, 1, [(2, 0, 2.0)] * 2, False),
+        ("database", {}, 0, [(1, 1, 2.0)], False),
+        ("database", {}, 1, [(1, 1, 2.0), (1, 1, 0.0)], False),
+        ("database", {}, 2, [(1, 1, 2.0), (1, 1, 0.0), (1, 2, 0.0)], False),
+        ("database", {"payment-infra-retry-v1": 3}, 0, [], True),
+        ("bad_attempt", {}, 0, [], True),
+        ("invalid_header", {"payment-infra-retry-v1": True}, 0, [], True),
+        ("invalid_header", {"payment-infra-retry-v1": None}, 0, [], True),
+        ("invalid_header", {"payment-infra-retry-v1": "1"}, 0, [], True),
+        ("invalid_header", {"payment-infra-retry-v1": 4}, 0, [], True),
+        ("invalid_header", {"payment-infra-retry-v2": 0}, 0, [], True),
+        ("database", {}, 4, [(1, 1, 2.0), (1, 1, 0.0), (1, 2, 0.0), (1, 3, 0.0)], True),
+    ],
+)
+async def test_handler_retry_policy(monkeypatch, outcome, metadata, fail_publishes, expected, reject) -> None:
     from app.broker import handlers
+    from app.broker.publisher import RetryPublicationError
+    from app.core.exceptions import GatewayUnavailable
+    from app.services.processing import InvalidPaymentAttempt
 
-    boom, calls = _Boom(), []
+    calls: list[tuple[int, int, float]] = []
+    delays: list[float] = []
 
-    class _Publisher:
-        async def schedule_retry(self, event):
-            calls.append(event.attempt)
+    class Processor:
+        async def handle(self, event):
+            if outcome == "invalid_header":
+                pytest.fail("Invalid retry metadata reached the payment processor")
+            if outcome == "database":
+                raise TimeoutError
+            if outcome == "gateway":
+                raise GatewayUnavailable("gateway unavailable")
+            if outcome == "bad_attempt":
+                raise InvalidPaymentAttempt("invalid attempt")
+            return outcome == "last_gateway"
 
-    monkeypatch.setattr(handlers, "PaymentProcessor", lambda *a, **kw: boom)
-    monkeypatch.setattr(handlers, "publisher", _Publisher())
-    event = PaymentCreatedEvent(payment_id=__import__("uuid").uuid4(), attempt=attempt)
+    class Publisher:
+        async def publish_retry(self, event, *, count, delay):
+            calls.append((event.attempt, count, delay))
+            if len(calls) <= fail_publishes:
+                raise RetryPublicationError("publish failed")
 
-    if should_retry:
-        # сессия не используется: PaymentProcessor подменён заглушкой
-        await handlers.handle_payment_created(event, session=cast(AsyncSession, None))
-        assert calls == [attempt]
-        assert not boom.marked
+    async def record_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(handlers, "PaymentProcessor", lambda *a, **kw: Processor())
+    monkeypatch.setattr(handlers, "publisher", Publisher())
+    monkeypatch.setattr(handlers, "sleep", record_sleep)
+    event = PaymentCreatedEvent(payment_id=uuid4())
+    message = cast(RabbitMessage, SimpleNamespace(headers=metadata))
+    call = handlers.handle_payment_created(event, session=cast(AsyncSession, None), message=message)
+    if reject:
+        with pytest.raises(RejectMessage) as rejected:
+            await call
+        assert rejected.value.extra_options["requeue"] is False
     else:
-        with pytest.raises(RuntimeError):
-            await handlers.handle_payment_created(event, session=cast(AsyncSession, None))
-        assert calls == []
-        assert boom.marked
+        await call
+    assert calls == expected
+    expected_delays = [2.0, 4.0, 8.0][metadata.get("payment-infra-retry-v1", 0) :] if calls else []
+    assert delays == expected_delays[: max(0, len(calls) - 1)]
