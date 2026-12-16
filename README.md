@@ -8,7 +8,8 @@ The service accepts payment requests, records events in a transactional outbox, 
 |---|---|---|
 | `api` | `uvicorn app.main:app` | HTTP and database access independent of RabbitMQ |
 | `outbox` | `python -m app.outbox_worker` | Publishes queued events with retries |
-| `consumer` | `faststream run app.consumer:app` | Runs the emulator, records the outcome and sends webhooks |
+| `consumer` | `faststream run app.consumer:app` | Runs the emulator and commits the outcome with any eligible webhook job |
+| `webhook-worker` | `python -m app.webhook_worker` | Delivers durable webhook jobs |
 | `migrate` | `alembic upgrade head` | One-shot schema migration |
 
 See the [architecture overview](docs/architecture/overview.md) for the data flow.
@@ -18,7 +19,7 @@ See the [architecture overview](docs/architecture/overview.md) for the data flow
 ```bash
 test -f .env || cp .env.example .env
 docker compose --profile demo up -d --build
-docker compose logs -f api outbox consumer webhook
+docker compose logs -f api outbox consumer webhook-worker webhook
 ```
 
 - Swagger: <http://localhost:8000/docs> (choose Authorize and enter `X-API-Key`).
@@ -38,9 +39,10 @@ uv run alembic upgrade head
 uv run uvicorn app.main:app --reload
 uv run python -m app.outbox_worker
 uv run faststream run app.consumer:app
+uv run python -m app.webhook_worker
 ```
 
-Use Docker or WSL for the relay on Windows. Set a webhook URL reachable from the consumer. See [local setup](docs/development/local-setup.md).
+Use Docker or WSL for the relay on Windows. Set a webhook URL reachable from the webhook worker. See [local setup](docs/development/local-setup.md).
 
 ```bash
 curl -s http://localhost:8000/health/live
@@ -129,7 +131,7 @@ Amounts are serialized as strings and stored as `NUMERIC(18,2)`. Currencies (`RU
 
 ## Webhook
 
-After a normal gateway outcome, the consumer sends a `POST` to the `webhook_url` supplied at payment creation.
+After a normal gateway outcome, the webhook worker sends a `POST` to the `webhook_url` supplied at payment creation.
 
 ```json
 {"payment_id":"6f1c…","status":"succeeded","amount":"199.90","currency":"RUB",
@@ -155,7 +157,7 @@ def verify_signature(secret: str, raw_body: bytes, signature_header: str) -> boo
     return hmac.compare_digest(expected, received)
 ```
 
-A `2xx` response completes delivery. Network errors or non-`2xx` responses can trigger retries. The default is three total attempts, including the initial request, with retry delays of 1s and 2s (`WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_BASE_DELAY`). The service updates `webhook_status` and `webhook_attempts` independently of the committed payment outcome. Receivers should handle duplicate notifications by payment ID. See [webhook delivery](docs/architecture/webhook-delivery.md) for recovery limitations.
+A `2xx` response completes delivery once the worker persists the result. The default budget is three reservations with minimum retry delays of 1s and 2s (`WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_BASE_DELAY`). For new jobs, `webhook_attempts` counts durable reservations, including a slot spent before POST if the worker crashes. A `failed` webhook means the service exhausted its budget without recording confirmed success. The receiver may still have processed a request. Receivers should deduplicate by payment ID. See [webhook delivery](docs/architecture/webhook-delivery.md).
 
 ## Delivery semantics
 
@@ -163,7 +165,7 @@ A `2xx` response completes delivery. Network errors or non-`2xx` responses can t
 
 - **HTTP.** A database uniqueness constraint protects `idempotency_key`. The service handles concurrent creation through `IntegrityError` and returns the original payment with its current status.
 - **Consumer.** A PostgreSQL row lock serializes processing for a payment through the emulator call and outcome commit. A terminal delivery skips processing. Loss of the transaction can allow another emulator call, including overlap if the previous call is still running. See [TD-001](docs/engineering/known-limitations.md).
-- A crash after payment commit and before webhook delivery can leave the webhook `pending`. Terminal payment redelivery skips processing (TD-002).
+- Eligible new payments commit durable webhook work with the payment outcome. The webhook worker recovers due work independently of terminal payment redelivery.
 
 For rollout and rollback, stop accepting deliveries with the outgoing consumer version and drain its active handlers before starting the replacement version. See [ADR-0004](docs/decisions/ADR-0004-payment-concurrency.md) for accepted recovery limits and the isolated load profile.
 
@@ -229,7 +231,7 @@ For `crash-1`, inspect consumer logs for retry timing. Inspect `payments.dlq` in
 
 ## Migrations
 
-Alembic uses asyncpg. The one-shot `migrate` container has `restart: "no"`. Compose starts `api`, `outbox`, and `consumer` after it completes successfully.
+Alembic uses asyncpg. The one-shot `migrate` container has `restart: "no"`. Compose starts `api`, `outbox`, `consumer` and `webhook-worker` after it completes successfully.
 
 ```bash
 # Generate a revision against the local development database

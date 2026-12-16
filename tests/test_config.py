@@ -1,4 +1,16 @@
-from app.core.config import PostgresSettings, Settings, get_settings
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import (
+    MAX_RESERVED_ATTEMPTS,
+    MAX_WEBHOOK_BACKOFF,
+    PostgresSettings,
+    Settings,
+    WebhookSettings,
+    WebhookWorkerSettings,
+    get_settings,
+    webhook_retry_delay,
+)
 
 
 def test_section_prefixes(monkeypatch) -> None:
@@ -27,3 +39,55 @@ def test_explicit_kwargs_beat_env(monkeypatch) -> None:
     monkeypatch.setenv("POSTGRES_HOST", "from-env")
     s = Settings(postgres=PostgresSettings(host="from-code"))
     assert s.postgres.host == "from-code"
+
+
+def test_webhook_worker_defaults_keep_retry_policy() -> None:
+    config = WebhookWorkerSettings()
+    webhook = WebhookSettings()
+    config.validate_compatibility(PostgresSettings(), webhook)
+    webhook.validate_retry_policy()
+
+    assert (config.poll_interval, config.concurrency, config.attempt_deadline, config.lease_duration) == (
+        1,
+        5,
+        10,
+        30,
+    )
+    assert webhook.max_attempts == 3
+    assert [webhook_retry_delay(webhook.base_delay, attempt) for attempt in (1, 2)] == [1, 2]
+
+
+def test_invalid_worker_environment_does_not_break_other_components(monkeypatch) -> None:
+    monkeypatch.setenv("WEBHOOK_WORKER_CONCURRENCY", "0")
+    assert Settings().webhook.max_attempts == 3
+    with pytest.raises(ValidationError, match="concurrency"):
+        WebhookWorkerSettings()
+
+
+def test_worker_rejects_insufficient_pool_and_lease() -> None:
+    with pytest.raises(ValueError, match="pool size"):
+        WebhookWorkerSettings().validate_compatibility(PostgresSettings(pool_size=4), WebhookSettings())
+    with pytest.raises(ValueError, match="operation timeout"):
+        WebhookWorkerSettings().validate_compatibility(PostgresSettings(), WebhookSettings(timeout=11))
+    with pytest.raises(ValueError, match="lease"):
+        WebhookWorkerSettings(lease_duration=15).validate_compatibility(PostgresSettings(), WebhookSettings())
+    with pytest.raises(ValidationError, match="lease_duration"):
+        WebhookWorkerSettings(lease_duration=1e100)
+    with pytest.raises(ValidationError, match="attempt_deadline"):
+        WebhookWorkerSettings(attempt_deadline=1e100)
+
+
+def test_webhook_backoff_ceiling_and_overflow_protection() -> None:
+    assert webhook_retry_delay(MAX_WEBHOOK_BACKOFF / 2, 2) == MAX_WEBHOOK_BACKOFF
+    assert webhook_retry_delay(0, MAX_RESERVED_ATTEMPTS) == 0
+    assert webhook_retry_delay(2.0**-1074, 1075) == 1
+    with pytest.raises(ValueError, match="365 days"):
+        webhook_retry_delay(MAX_WEBHOOK_BACKOFF + 1, 1)
+    with pytest.raises(ValueError, match="365 days"):
+        webhook_retry_delay(1, MAX_RESERVED_ATTEMPTS)
+    with pytest.raises(ValueError, match="365 days"):
+        WebhookSettings(max_attempts=MAX_RESERVED_ATTEMPTS).validate_retry_policy()
+    with pytest.raises(ValueError, match="PostgreSQL integer"):
+        WebhookSettings(max_attempts=MAX_RESERVED_ATTEMPTS + 1).validate_retry_policy()
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        WebhookSettings(base_delay=float("nan")).validate_retry_policy()

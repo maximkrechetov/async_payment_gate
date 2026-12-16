@@ -8,9 +8,9 @@ flowchart LR
  DB --> Relay --> RabbitMQ --> Consumer
  Consumer --> DB
  Consumer --> Emulator
- Consumer --> Webhook[External webhook]
+ DB --> Worker[Webhook worker] --> Webhook[External webhook]
 ```
 
-API acceptance is not payment completion. The API writes payment and outbox in one transaction; the relay publishes separately; the consumer commits the outcome before sending a webhook. No distributed exactly-once guarantee exists. See [lifecycle](payment-lifecycle.md), [outbox](transactional-outbox.md), [messaging](messaging.md), and [limitations](../engineering/known-limitations.md).
+The API writes payment and outbox in one transaction, and the relay publishes separately. The consumer commits an eligible terminal outcome and its webhook job together. The independent worker reserves attempts in PostgreSQL and sends the HTTP request after releasing its database session. Recovery can repeat a request after an uncertain result or loss of lease. See [lifecycle](payment-lifecycle.md), [outbox](transactional-outbox.md), [messaging](messaging.md), and [webhook delivery](webhook-delivery.md).
 
 Evidence: `app/main.py`, `app/services/payments.py`, `app/outbox_worker.py`, `app/services/processing.py`, `docker-compose.yml`.

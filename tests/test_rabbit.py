@@ -22,7 +22,7 @@ from app.broker.topology import (
     RETRY_QUEUE,
     RETRY_RK,
 )
-from app.core.config import GatewaySettings, WebhookSettings, settings
+from app.core.config import GatewaySettings, WebhookSettings, WebhookWorkerSettings, settings
 from app.core.exceptions import GatewayUnavailable
 from app.db.models import Outbox, OutboxStatus, Payment, PaymentStatus
 from app.outbox_worker import publish_batch
@@ -32,6 +32,7 @@ from app.services.gateway import ChargeResult, PaymentGatewayEmulator
 from app.services.payments import PaymentService
 from app.services.processing import PaymentProcessor
 from app.services.webhook import WebhookNotifier
+from app.webhook_worker import WebhookWorker
 
 pytestmark = pytest.mark.integration
 
@@ -222,7 +223,7 @@ async def test_consumer_infrastructure_disposition(
             broker,
         ):
             notifier = WebhookNotifier(client, WebhookSettings())
-            monkeypatch.setattr(handlers, "get_webhook_notifier", lambda: notifier)
+            worker = WebhookWorker(session_factory, notifier, WebhookWorkerSettings())
             await broker.start()
             await broker.publish(
                 event, exchange=PAYMENTS_EXCHANGE, routing_key=PAYMENTS_NEW_RK, persist=True, headers=headers
@@ -234,7 +235,8 @@ async def test_consumer_infrastructure_disposition(
                 assert dead.headers[INFRA_RETRY_HEADER] == headers[INFRA_RETRY_HEADER]
                 await dead.ack()
             else:
-                await webhook.wait()
+                await worker.run(webhook)
+                assert webhook.is_set()
     finally:
         await publisher.aclose()
         if scenario == "publisher_outage":
@@ -363,7 +365,7 @@ async def test_consumer_connection_close_redelivers_before_ack(rabbit, channel, 
     try:
         async with asyncio.timeout(12), httpx.AsyncClient(transport=httpx.MockTransport(webhook)) as client:
             notifier = WebhookNotifier(client, WebhookSettings())
-            monkeypatch.setattr(handlers, "get_webhook_notifier", lambda: notifier)
+            worker = WebhookWorker(session_factory, notifier, WebhookWorkerSettings())
             first_broker = RabbitBroker(rabbit)
             first_broker.include_router(handlers.router)
             async with first_broker:
@@ -388,7 +390,8 @@ async def test_consumer_connection_close_redelivers_before_ack(rabbit, channel, 
             second_broker.include_router(handlers.router)
             async with second_broker:
                 await second_broker.start()
-                await webhook_seen.wait()
+                await worker.run(webhook_seen)
+                assert webhook_seen.is_set()
     finally:
         await publisher.aclose()
     assert calls == [1, 1]
@@ -460,7 +463,7 @@ async def test_consumer_concurrent_logical_attempts(rabbit, channel, session_fac
             broker,
         ):
             notifier = WebhookNotifier(client, WebhookSettings())
-            monkeypatch.setattr(handlers, "get_webhook_notifier", lambda: notifier)
+            worker = WebhookWorker(session_factory, notifier, WebhookWorkerSettings())
             await broker.start()
             try:
                 await broker.publish(event, exchange=PAYMENTS_EXCHANGE, routing_key=PAYMENTS_NEW_RK)
@@ -486,6 +489,8 @@ async def test_consumer_concurrent_logical_attempts(rabbit, channel, session_fac
             finally:
                 release_first.set()
             await all_deliveries_processed.wait()
+            assert await worker.run_once()
+            assert not await worker.run_once()
     finally:
         await publisher.aclose()
     assert sorted(completed) == [1, 2, 2]

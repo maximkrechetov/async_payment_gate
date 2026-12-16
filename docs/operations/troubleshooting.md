@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Use `docker compose ps` and `docker compose logs --tail=100 api outbox consumer` for local diagnosis. Redact secrets and sensitive payloads before sharing logs.
+Use `docker compose ps` and `docker compose logs --tail=100 api outbox consumer webhook-worker` for local diagnosis. Redact secrets and sensitive payloads before sharing logs.
 
 | Symptom | Inspect |
 |---|---|
@@ -8,9 +8,9 @@ Use `docker compose ps` and `docker compose logs --tail=100 api outbox consumer`
 | Readiness 503 | PostgreSQL connectivity and migration state |
 | Pending outbox | Broker availability, available_at, attempts, last_error |
 | Pending payment | Outbox state, payments.new/retry/DLQ, consumer logs |
-| Terminal payment, pending webhook | Crash gap or technical failure path |
-| Failed webhook | HTTP response, reachable URL, timeout and attempts |
+| Terminal payment, pending webhook | Job existence, state and due time, worker health, and eligibility for legacy or technical exhaustion |
+| Failed webhook | Coarse outcome and reservation count. Unknown outcome can mean the receiver already applied the POST |
 
-Readiness checks DB only, not broker or consumer. Do not purge queues, replay messages, reset payment state or delete volumes without explicit approval and an impact assessment. No automatic webhook recovery is implemented.
+API readiness covers PostgreSQL. Inspect webhook worker status and job backlog separately. Workers recover eligible due jobs and expired leases automatically. Historical payments without delivery jobs and terminal exhausted jobs require a separate operator decision before any replay. Queue purge, manual replay, state reset and volume deletion require explicit approval.
 
 Evidence: `app/api/health.py`, `app/outbox_worker.py`, `app/services/processing.py`, `app/services/webhook.py`.

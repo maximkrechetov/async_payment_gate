@@ -1,8 +1,13 @@
 from functools import lru_cache
+from math import frexp, isfinite, ldexp
 from urllib.parse import quote, quote_plus
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+MAX_WEBHOOK_BACKOFF = 31_536_000
+MAX_RESERVED_ATTEMPTS = 2_147_483_647
+WEBHOOK_OWNERSHIP_MARGIN = 5.0
 
 
 def _config(prefix: str = "") -> SettingsConfigDict:
@@ -82,6 +87,46 @@ class WebhookSettings(BaseSettings):
     max_attempts: int = 3
     base_delay: float = 1.0
     secret: str = "webhook-signing-secret"
+
+    def validate_retry_policy(self) -> None:
+        if not 1 <= self.max_attempts <= MAX_RESERVED_ATTEMPTS:
+            raise ValueError("Webhook max attempts must be a positive PostgreSQL integer")
+        if not isfinite(self.base_delay) or self.base_delay < 0:
+            raise ValueError("Webhook base delay must be finite and nonnegative")
+        if self.max_attempts > 1:
+            webhook_retry_delay(self.base_delay, self.max_attempts - 1)
+
+
+def webhook_retry_delay(base_delay: float, attempt: int) -> float:
+    """Return the delay after an attempt, rejecting excessive schedules before scaling."""
+    if attempt < 1 or not isfinite(base_delay) or base_delay < 0:
+        raise ValueError("Invalid webhook attempt or base delay")
+    if base_delay == 0:
+        return 0.0
+    exponent = attempt - 1
+    if frexp(base_delay)[1] + exponent > frexp(MAX_WEBHOOK_BACKOFF)[1]:
+        raise ValueError("Webhook backoff must not exceed 365 days")
+    delay = ldexp(base_delay, exponent)
+    if delay > MAX_WEBHOOK_BACKOFF:
+        raise ValueError("Webhook backoff must not exceed 365 days")
+    return delay
+
+
+class WebhookWorkerSettings(BaseSettings):
+    model_config = _config("WEBHOOK_WORKER_")
+
+    poll_interval: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    concurrency: int = Field(default=5, ge=1)
+    attempt_deadline: float = Field(default=10.0, gt=0, le=31_536_000, allow_inf_nan=False)
+    lease_duration: float = Field(default=30.0, gt=0, le=31_536_000, allow_inf_nan=False)
+
+    def validate_compatibility(self, postgres: PostgresSettings, webhook: WebhookSettings) -> None:
+        if self.concurrency > postgres.pool_size:
+            raise ValueError("Webhook worker concurrency must not exceed the configured PostgreSQL pool size")
+        if not isfinite(webhook.timeout) or not 0 < webhook.timeout <= self.attempt_deadline:
+            raise ValueError("Webhook operation timeout must be positive and no longer than the attempt deadline")
+        if self.lease_duration <= self.attempt_deadline + WEBHOOK_OWNERSHIP_MARGIN:
+            raise ValueError("Webhook lease must exceed the attempt deadline plus the ownership margin")
 
 
 class Settings(BaseSettings):

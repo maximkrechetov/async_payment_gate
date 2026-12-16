@@ -23,7 +23,6 @@ from app.db.session import get_consumer_session
 from app.schemas.events import PaymentCreatedEvent
 from app.services.gateway import get_gateway
 from app.services.processing import InvalidPaymentAttempt, PaymentProcessor
-from app.services.webhook import get_webhook_notifier
 
 logger = logging.getLogger(__name__)
 router = RabbitRouter()
@@ -95,7 +94,7 @@ async def handle_payment_created(
         logger.warning("Payment %s: %s", event.payment_id, exc)
         raise RejectMessage(requeue=False) from exc
 
-    processor = PaymentProcessor(session, get_gateway(), get_webhook_notifier())
+    processor = PaymentProcessor(session, get_gateway())
     try:
         terminal_gateway_failure = await processor.handle(event)
     except InvalidPaymentAttempt as exc:
