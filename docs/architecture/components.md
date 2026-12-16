@@ -4,7 +4,8 @@
 |---|---|---|
 | API | `app.main:app` | HTTP, database only at runtime |
 | Relay | `app.outbox_worker` | Poll and publish outbox |
-| Consumer | `app.consumer:app` | Process events, gateway and webhook |
+| Consumer | `app.consumer:app` | Process payment events and commit eligible terminal outcomes with delivery jobs |
+| Webhook worker | `python -m app.webhook_worker` | Reserve, send and recover PostgreSQL delivery jobs with its own DB pool and HTTP client |
 | Migrate | `alembic upgrade head` | One-shot schema upgrade |
 | Demo receiver | `scripts.webhook_receiver:app` | Optional demo HTTP receiver |
 

@@ -1,5 +1,4 @@
 import asyncio
-import logging
 from datetime import UTC, datetime
 
 from sqlalchemy import text
@@ -8,12 +7,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.exceptions import GatewayUnavailable
-from app.db.models import Payment, PaymentStatus, WebhookStatus
+from app.db.models import Payment, PaymentStatus
+from app.repositories.webhook_deliveries import enqueue_delivery
 from app.schemas.events import PaymentCreatedEvent
 from app.services.gateway import PaymentGatewayEmulator
-from app.services.webhook import WebhookNotifier
-
-logger = logging.getLogger(__name__)
 
 GATEWAY_TIMEOUT = 10.0
 LOCK_TIMEOUT = "12s"
@@ -28,11 +25,9 @@ class PaymentProcessor:
         self,
         session: AsyncSession,
         gateway: PaymentGatewayEmulator,
-        notifier: WebhookNotifier,
     ) -> None:
         self._session = session
         self._gateway = gateway
-        self._notifier = notifier
 
     async def handle(self, event: PaymentCreatedEvent) -> bool:
         """Return whether an exhausted gateway failure was durably finalized."""
@@ -64,6 +59,9 @@ class PaymentProcessor:
                 payment.status = PaymentStatus.SUCCEEDED if result.succeeded else PaymentStatus.FAILED
                 payment.error = None if result.succeeded else result.detail
                 payment.processed_at = datetime.now(UTC)
+                webhook = settings.webhook
+                webhook.validate_retry_policy()
+                enqueue_delivery(self._session, payment.id, webhook.max_attempts, webhook.base_delay)
             try:
                 await self._session.commit()
             except (SQLAlchemyError, OSError):
@@ -93,18 +91,4 @@ class PaymentProcessor:
                 return True
             raise gateway_failure
 
-        try:
-            delivery = await self._notifier.send(payment)
-            payment.webhook_status = WebhookStatus.DELIVERED if delivery.delivered else WebhookStatus.FAILED
-            payment.webhook_attempts = delivery.attempts
-            payment.webhook_error = delivery.error
-            payment.webhook_delivered_at = delivery.delivered_at
-            await self._session.commit()
-        except Exception:
-            logger.error("Webhook processing failed after terminal commit for payment %s", event.payment_id)
-            # A failed rollback here must not route a terminal payment to a payment retry.
-            try:
-                await self._session.rollback()
-            except Exception:
-                logger.error("Webhook transaction cleanup failed for payment %s", event.payment_id)
         return False

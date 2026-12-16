@@ -6,4 +6,5 @@ Status `Observed — rationale inferred, pending confirmation` identifies histor
 - [ADR-0002: RabbitMQ retry topology](ADR-0002-rabbitmq-retry.md)
 - [ADR-0003: Separate webhook outcome](ADR-0003-webhook-outcome.md)
 - [ADR-0004: Serialize payment processing in PostgreSQL](ADR-0004-payment-concurrency.md) (Accepted)
+- [ADR-0005: Persist webhook delivery intent in PostgreSQL](ADR-0005-durable-webhook-delivery.md) (Accepted)
 - [ADR template](ADR-TEMPLATE.md)

@@ -5,6 +5,7 @@ from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import (
+    DOUBLE_PRECISION,
     CheckConstraint,
     ForeignKey,
     Index,
@@ -38,6 +39,19 @@ class WebhookStatus(StrEnum):
     PENDING = "pending"
     DELIVERED = "delivered"
     FAILED = "failed"
+
+
+class WebhookDeliveryState(StrEnum):
+    PENDING = "pending"
+    IN_FLIGHT = "in_flight"
+    DELIVERED = "delivered"
+    FAILED = "failed"
+
+
+class WebhookOutcome(StrEnum):
+    SUCCESS = "success"
+    UNSUCCESSFUL = "unsuccessful"
+    UNKNOWN = "unknown"
 
 
 class OutboxStatus(StrEnum):
@@ -95,6 +109,62 @@ class Payment(Base):
 
     created_at: Mapped[datetime] = mapped_column(server_default=func.now(), index=True)
     processed_at: Mapped[datetime | None] = mapped_column()
+
+
+class WebhookDelivery(Base):
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (
+        CheckConstraint(
+            "max_attempts >= 1 AND reserved_attempts BETWEEN 0 AND max_attempts",
+            name="budget",
+        ),
+        CheckConstraint(
+            "base_delay_seconds >= 0 AND base_delay_seconds < 'Infinity'::double precision",
+            name="delay",
+        ),
+        CheckConstraint(
+            "last_outcome IS NULL OR last_outcome IN ('success','unsuccessful','unknown')",
+            name="outcome",
+        ),
+        CheckConstraint(
+            "(state = 'pending' AND available_at IS NOT NULL AND owner_token IS NULL "
+            "AND finished_at IS NULL AND reserved_attempts < max_attempts AND "
+            "((reserved_attempts = 0 AND last_outcome IS NULL) OR "
+            "(reserved_attempts > 0 AND last_outcome IS NOT NULL "
+            "AND last_outcome IN ('unsuccessful','unknown')))) OR "
+            "(state = 'in_flight' AND available_at IS NOT NULL AND owner_token IS NOT NULL "
+            "AND finished_at IS NULL AND reserved_attempts >= 1 AND "
+            "((reserved_attempts = 1 AND last_outcome IS NULL) OR "
+            "(reserved_attempts > 1 AND last_outcome IS NOT NULL "
+            "AND last_outcome IN ('unsuccessful','unknown')))) OR "
+            "(state = 'delivered' AND available_at IS NULL AND owner_token IS NULL "
+            "AND finished_at IS NOT NULL AND reserved_attempts >= 1 "
+            "AND last_outcome IS NOT DISTINCT FROM 'success') OR "
+            "(state = 'failed' AND available_at IS NULL AND owner_token IS NULL "
+            "AND finished_at IS NOT NULL AND reserved_attempts = max_attempts "
+            "AND last_outcome IS NOT NULL AND last_outcome IN ('unsuccessful','unknown'))",
+            name="shape",
+        ),
+        Index(
+            "ix_webhook_deliveries_available",
+            "available_at",
+            "payment_id",
+            postgresql_where=text("state IN ('pending','in_flight')"),
+        ),
+    )
+
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("payments.id", name="fk_webhook_deliveries_payment_id", ondelete="RESTRICT"), primary_key=True
+    )
+    state: Mapped[str] = mapped_column(Text, server_default=WebhookDeliveryState.PENDING)
+    reserved_attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    max_attempts: Mapped[int] = mapped_column(Integer)
+    base_delay_seconds: Mapped[float] = mapped_column(DOUBLE_PRECISION)
+    available_at: Mapped[datetime | None] = mapped_column(server_default=func.clock_timestamp())
+    owner_token: Mapped[uuid.UUID | None] = mapped_column()
+    last_outcome: Mapped[str | None] = mapped_column(Text)
+    finished_at: Mapped[datetime | None] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(server_default=func.clock_timestamp())
 
 
 class Outbox(Base):

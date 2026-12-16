@@ -5,7 +5,7 @@ Severity reflects potential production impact. Entries describe known limitation
 | ID | Risk | Evidence / direction to investigate |
 |---|---|---|
 | TD-001 | Resolved in scope on 2026-12-14 | A PostgreSQL row lock serializes emulator calls through payment finalization while the transaction remains healthy. Transaction loss can lead to another call or overlap. Sequential same-attempt redelivery, the fallback counter reset window and the DLQ durability gap remain accepted. The latency target was verified for the isolated healthy profile. Provider idempotency remains outside scope. See the [completed plan and rollout requirements](../plans/completed/2026-12-07-td-001-payment-concurrency.md). |
-| TD-002 | High: stranded webhook | Same file: payment commit before delivery, terminal skip, no webhook on exhausted technical failure; investigate durable delivery |
+| TD-002 | Resolved in scope on 2026-12-16 | Eligible new success and business decline commit webhook intent atomically. The independent worker recovers due work within the durable reservation budget. Unknown delivery and possible duplicate POST remain accepted. Historical rows and technical exhaustion remain outside recovery. See the [completed plan and rollback requirements](../plans/completed/2026-12-15-td-002-webhook-delivery-reliability.md). |
 | TD-003 | High: SSRF exposure if untrusted callers | `app/schemas/payments.py`, `app/services/webhook.py`: URL syntax only; assess egress policy and destination validation |
 | TD-004 | Contract decision | `app/services/payments.py`: changed valid body replays existing key; preserve unless explicitly changed |
 | TD-005 | Medium: broad exception retry | `app/broker/handlers.py`: broad catch; assess permanent vs transient failures and actual ACK behavior |
@@ -13,6 +13,8 @@ Severity reflects potential production impact. Entries describe known limitation
 | TD-007 | Documentation drift (resolved in M2) | The README now identifies health endpoints as unauthenticated and describes the webhook default as three total attempts. |
 
 ## Outbox and webhook findings
+
+The TD-011 inline logging evidence and TD-013 absence of a deadline describe the baseline before TD-002. The dedicated worker suppresses HTTPX URL logging and applies an overall attempt deadline. The listed follow-up items remain open, including response size limits and logging outside the worker path.
 
 The evidence below comes from source inspection and the indicated local probe. The manual Codex scenario traces were unavailable for attribution. Required verification identifies the remaining coverage needed to reproduce the effects or establish a future fix.
 
