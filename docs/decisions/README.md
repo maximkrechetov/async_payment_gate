@@ -9,4 +9,5 @@ Status `Observed — rationale inferred, pending confirmation` identifies histor
 - [ADR-0005: Persist webhook delivery intent in PostgreSQL](ADR-0005-durable-webhook-delivery.md) (Accepted)
 - [ADR-0006: Enforce webhook destination policy at connection time](ADR-0006-webhook-destination-policy.md) (Accepted)
 - [ADR-0007: Reject conflicting payment requests in v1](ADR-0007-idempotency-conflict.md) (Accepted)
+- [ADR-0008: Classify payment processing failures by origin](ADR-0008-consumer-failure-classification.md) (Accepted)
 - [ADR template](ADR-TEMPLATE.md)

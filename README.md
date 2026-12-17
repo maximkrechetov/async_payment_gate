@@ -186,7 +186,7 @@ For rollout and rollback, stop accepting deliveries with the outgoing consumer v
 
 ### Retry and DLQ
 
-An expected gateway outage can advance the logical attempt. Defaults are three logical attempts and delays of 2s and 4s (`RETRY_MAX_ATTEMPTS`, `RETRY_BASE_DELAY`). A pending payment can repeat the same number on redelivery. The last gateway outage commits `failed` before rejection. Infrastructure failures preserve the logical attempt and have three additional retries per delivery branch, with minimum delays of 2s, 4s and 8s. Exhaustion rejects the delivery and leaves the payment outcome intact. See [messaging](docs/architecture/messaging.md) for confirmation and DLQ limits.
+Only a committed nonfinal gateway outage advances the logical attempt. Defaults are three logical attempts and delays of 2s and 4s (`RETRY_MAX_ATTEMPTS`, `RETRY_BASE_DELAY`). Infrastructure and unknown processing failures preserve the number and use up to three additional retries per delivery branch with minimum delays of 2s, 4s and 8s. A pending payment can repeat a call. A final gateway outage commits `failed` before rejection. Infrastructure exhaustion leaves the payment outcome intact. If rollback and session invalidation both fail, the delivery stays unacknowledged until channel or connection closure. See [messaging](docs/architecture/messaging.md) for recovery limits.
 
 A business decline stores a terminal `failed` outcome and triggers a webhook without scheduling an application-level payment retry. The emulator defaults to a 2–5 second delay and a 10% business decline rate.
 

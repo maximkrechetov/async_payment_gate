@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from typing import Annotated
 
 from faststream import AckPolicy, Depends
-from faststream.exceptions import RejectMessage
+from faststream.exceptions import RejectMessage, SkipMessage
 from faststream.rabbit import Channel, RabbitMessage, RabbitRouter
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,11 +22,27 @@ from app.core.retry import exponential_delay
 from app.db.session import get_consumer_session
 from app.schemas.events import PaymentCreatedEvent
 from app.services.gateway import get_gateway
-from app.services.processing import InvalidPaymentAttempt, PaymentProcessor
+from app.services.processing import FailureOrigin, InvalidPaymentAttempt, PaymentProcessor
 
 logger = logging.getLogger(__name__)
 router = RabbitRouter()
 publisher = PaymentEventPublisher(settings.rabbitmq.url)
+
+
+def _failure_reason(exc: Exception, origin: FailureOrigin) -> str:
+    if origin == "attempt_guard" and isinstance(exc, InvalidPaymentAttempt):
+        return "invalid_attempt"
+    if origin == "committed_gateway_retry" and isinstance(exc, GatewayUnavailable):
+        return "gateway_retry"
+    if origin == "gateway_call":
+        return "gateway_unknown"
+    if origin == "reconciliation":
+        return "reconciliation_unknown"
+    if origin == "commit_unknown":
+        return "commit_unknown"
+    if isinstance(exc, (SQLAlchemyError, OSError)):
+        return "infrastructure_error"
+    return "processing_unknown"
 
 
 def _read_infra_count(headers: Mapping[str, object]) -> int:
@@ -97,27 +113,22 @@ async def handle_payment_created(
     processor = PaymentProcessor(session, get_gateway())
     try:
         terminal_gateway_failure = await processor.handle(event)
-    except InvalidPaymentAttempt as exc:
-        logger.warning("Payment %s: invalid logical attempt (%d)", event.payment_id, event.attempt)
-        raise RejectMessage(requeue=False) from exc
-    except GatewayUnavailable:
-        await _retry_with_fallback(event, count, gateway_retry=True)
-    except (SQLAlchemyError, OSError) as exc:
-        logger.warning(
-            "Payment %s: infrastructure failure (attempt=%d, type=%s)",
-            event.payment_id,
-            event.attempt,
-            type(exc).__name__,
-        )
-        await _retry_with_fallback(event, count, gateway_retry=False)
     except Exception as exc:
-        logger.error(
-            "Payment %s: unexpected processing failure (attempt=%d, type=%s)",
-            event.payment_id,
-            event.attempt,
-            type(exc).__name__,
-        )
-        raise RejectMessage(requeue=False) from exc
+        if processor.cleanup_failed:
+            logger.critical(
+                "Payment %s: cleanup_failed (origin=%s, attempt=%d, infra=%d), delivery unsettled",
+                event.payment_id,
+                processor.failure_origin,
+                event.attempt,
+                count,
+            )
+            raise SkipMessage() from None
+        reason = _failure_reason(exc, processor.failure_origin)
+        log = logger.error if reason.endswith("_unknown") else logger.warning
+        log("Payment %s: %s (attempt=%d, infra=%d)", event.payment_id, reason, event.attempt, count)
+        if reason == "invalid_attempt":
+            raise RejectMessage(requeue=False) from None
+        await _retry_with_fallback(event, count, gateway_retry=reason == "gateway_retry")
     else:
         if not terminal_gateway_failure:
             return
