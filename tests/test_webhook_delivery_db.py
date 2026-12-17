@@ -132,6 +132,48 @@ async def test_expired_reservations_fence_stale_completion_and_recover_final_att
         assert payment.status is PaymentStatus.SUCCEEDED
 
 
+@pytest.mark.parametrize(
+    ("outcome", "error"),
+    [(WebhookOutcome.POLICY_REJECTED, "destination_blocked"), (WebhookOutcome.RESOLUTION_FAILED, "dns_no_address")],
+)
+@pytest.mark.parametrize("prior", [None, WebhookOutcome.UNKNOWN, WebhookOutcome.UNSUCCESSFUL])
+async def test_terminal_destination_result_preserves_reservations(session_factory, outcome, error, prior) -> None:
+    payment_id = await _terminal_payment(session_factory)
+    original = None
+    if prior is not None:
+        async with session_factory.begin() as session:
+            original = await claim_due(session, uuid4(), 30)
+        assert original is not None
+        code = "dns_unavailable" if prior is WebhookOutcome.UNSUCCESSFUL else "http_transport_error"
+        async with session_factory.begin() as session:
+            assert await complete_delivery(session, original, prior, code)
+        async with session_factory() as session:
+            payment = await session.get(Payment, payment_id)
+            job = await session.get(WebhookDelivery, payment_id)
+            assert job.last_outcome == prior and job.state == WebhookDeliveryState.PENDING
+            assert payment.webhook_status is WebhookStatus.PENDING and payment.webhook_error == code
+            assert payment.webhook_attempts == job.reserved_attempts == 1
+        await _make_due(session_factory, payment_id)
+    async with session_factory.begin() as session:
+        reservation = await claim_due(session, uuid4(), 30)
+    assert reservation is not None
+    async with session_factory.begin() as session:
+        if original is not None:
+            assert not await complete_delivery(session, original, outcome, error)
+        assert await complete_delivery(session, reservation, outcome, error)
+    async with session_factory.begin() as session:
+        assert not await complete_delivery(session, reservation, WebhookOutcome.SUCCESS)
+        assert await claim_due(session, uuid4(), 30) is None
+        job = await session.get(WebhookDelivery, payment_id)
+        payment = await session.get(Payment, payment_id)
+        assert job.last_outcome == outcome and job.state == WebhookDeliveryState.FAILED
+        assert job.owner_token is None and job.available_at is None and job.finished_at is not None
+        assert payment.webhook_attempts == job.reserved_attempts == (1 if prior is None else 2)
+        assert job.max_attempts == 3 and payment.status is PaymentStatus.SUCCEEDED
+        assert payment.webhook_status is WebhookStatus.FAILED
+        assert payment.webhook_error == error and payment.webhook_delivered_at is None
+
+
 def test_webhook_migration_upgrade_and_disposable_downgrade_preserve_records(monkeypatch) -> None:
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "alembic"))
@@ -210,6 +252,40 @@ def test_webhook_migration_upgrade_and_disposable_downgrade_preserve_records(mon
         finally:
             await engine.dispose()
 
+    async def snapshot(dsn: URL, phase: str = "") -> str:
+        engine = create_async_engine(dsn)
+        try:
+            async with engine.begin() as conn:
+                if phase == "claim":
+                    await conn.execute(
+                        text(
+                            "UPDATE webhook_deliveries SET state='in_flight',reserved_attempts=2,"
+                            "owner_token=gen_random_uuid(),last_outcome='unknown'"
+                        )
+                    )
+                if phase == "reject":
+                    for mutation in (
+                        "state='pending',owner_token=NULL,last_outcome='policy_rejected'",
+                        "last_outcome='resolution_failed'",
+                        "state='failed',owner_token=NULL,available_at=NULL,finished_at=now()",
+                        "state='failed',owner_token=NULL,available_at=NULL,finished_at=now(),"
+                        "reserved_attempts=0,last_outcome='policy_rejected'",
+                    ):
+                        with pytest.raises(IntegrityError, match="ck_webhook_deliveries_shape"):
+                            async with conn.begin_nested():
+                                await conn.execute(text(f"UPDATE webhook_deliveries SET {mutation}"))
+                    await conn.execute(
+                        text(
+                            "UPDATE webhook_deliveries SET state='failed',owner_token=NULL,available_at=NULL,"
+                            "finished_at=now(),last_outcome='policy_rejected'"
+                        )
+                    )
+                value = await conn.scalar(text("SELECT row_to_json(w)::text FROM webhook_deliveries w"))
+                assert isinstance(value, str)
+                return value
+        finally:
+            await engine.dispose()
+
     with PostgresContainer("postgres:18-alpine") as container:
         dsn = make_url(container.get_connection_url()).set(drivername="postgresql+asyncpg")
         for name, value in {
@@ -224,9 +300,19 @@ def test_webhook_migration_upgrade_and_disposable_downgrade_preserve_records(mon
         assert make_url(PostgresSettings().dsn) == dsn
         command.upgrade(config, "0001_initial")
         asyncio.run(verify_and_seed(dsn, "legacy"))
-        command.upgrade(config, "head")
+        command.upgrade(config, "0002_webhook_deliveries")
         asyncio.run(verify_and_seed(dsn, "upgraded"))
+        original = asyncio.run(snapshot(dsn, "claim"))
+        command.upgrade(config, "head")
+        assert asyncio.run(snapshot(dsn)) == original
+        command.downgrade(config, "0002_webhook_deliveries")
+        assert asyncio.run(snapshot(dsn)) == original
         command.downgrade(config, "0001_initial")
         asyncio.run(verify_and_seed(dsn, "downgraded"))
         command.upgrade(config, "head")
         asyncio.run(verify_and_seed(dsn, "upgraded"))
+        asyncio.run(snapshot(dsn, "claim"))
+        rejected = asyncio.run(snapshot(dsn, "reject"))
+        with pytest.raises(RuntimeError, match="invalidate terminal webhook outcomes"):
+            command.downgrade(config, "0002_webhook_deliveries")
+        assert asyncio.run(snapshot(dsn)) == rejected

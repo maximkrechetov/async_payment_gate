@@ -54,7 +54,10 @@ async def _record_outcome(
         job.finished_at = timestamp
         status = WebhookStatus.DELIVERED
         delivered_at = timestamp
-    elif job.reserved_attempts == job.max_attempts:
+    elif job.reserved_attempts == job.max_attempts or outcome in (
+        WebhookOutcome.POLICY_REJECTED,
+        WebhookOutcome.RESOLUTION_FAILED,
+    ):
         job.state = WebhookDeliveryState.FAILED
         job.available_at = None
         job.finished_at = timestamp

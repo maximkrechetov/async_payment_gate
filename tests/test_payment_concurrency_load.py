@@ -233,7 +233,7 @@ def run_observed_webhook_worker(samples: Queue[Sample], release: Event, stop: Ev
             async with httpx.AsyncClient(
                 transport=httpx.MockTransport(receive), timeout=webhook_settings.timeout
             ) as client:
-                delivery = ObservedWorker(factory, ObservedNotifier(client, webhook_settings), worker_settings)
+                delivery = ObservedWorker(factory, ObservedNotifier(client.post, webhook_settings), worker_settings)
                 ready = asyncio.Event()
                 async with asyncio.TaskGroup() as tasks:
                     tasks.create_task(bridge(release, start_polling))

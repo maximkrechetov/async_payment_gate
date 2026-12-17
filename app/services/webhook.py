@@ -2,12 +2,14 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
+from typing import Protocol
 
 import httpx
 
 from app.core.config import WebhookSettings
 from app.db.models import WebhookOutcome
 from app.repositories.webhook_deliveries import WebhookRequest
+from app.services.webhook_destination import PolicyRejected, ResolutionFailure
 
 
 @dataclass(slots=True)
@@ -16,9 +18,13 @@ class DeliveryResult:
     error: str | None = None
 
 
+class SignedPost(Protocol):
+    async def __call__(self, url: str, *, content: bytes, headers: dict[str, str]) -> httpx.Response: ...
+
+
 class WebhookNotifier:
-    def __init__(self, client: httpx.AsyncClient, cfg: WebhookSettings) -> None:
-        self._client = client
+    def __init__(self, sender: SignedPost, cfg: WebhookSettings) -> None:
+        self._sender = sender
         self._cfg = cfg
 
     async def send(self, request: WebhookRequest) -> DeliveryResult:
@@ -32,13 +38,15 @@ class WebhookNotifier:
         }
 
         try:
-            response = await self._client.post(request.url, content=body, headers=headers, follow_redirects=False)
+            response = await self._sender(request.url, content=body, headers=headers)
             response.raise_for_status()
+        except PolicyRejected:
+            return DeliveryResult(WebhookOutcome.POLICY_REJECTED, "destination_blocked")
+        except ResolutionFailure as exc:
+            outcome = WebhookOutcome.RESOLUTION_FAILED if exc.permanent else WebhookOutcome.UNSUCCESSFUL
+            return DeliveryResult(outcome, exc.code)
         except httpx.HTTPStatusError as exc:
             return DeliveryResult(WebhookOutcome.UNSUCCESSFUL, f"http_status_{exc.response.status_code}")
         except httpx.HTTPError:
             return DeliveryResult(WebhookOutcome.UNKNOWN, "http_transport_error")
         return DeliveryResult(WebhookOutcome.SUCCESS)
-
-    async def aclose(self) -> None:
-        await self._client.aclose()

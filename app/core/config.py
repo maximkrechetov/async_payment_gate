@@ -1,9 +1,12 @@
+import json
 from functools import lru_cache
+from ipaddress import ip_address, ip_network
 from math import frexp, isfinite, ldexp
+from typing import Annotated, Literal, Self
 from urllib.parse import quote, quote_plus
 
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 MAX_WEBHOOK_BACKOFF = 31_536_000
 MAX_RESERVED_ATTEMPTS = 2_147_483_647
@@ -112,8 +115,77 @@ def webhook_retry_delay(base_delay: float, attempt: int) -> float:
     return delay
 
 
+class ExtraPort(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    scheme: Literal["http", "https"]
+    port: int = Field(ge=1, le=65535)
+
+    @model_validator(mode="after")
+    def reject_default(self) -> Self:
+        if self.port == (80 if self.scheme == "http" else 443):
+            raise ValueError("redundant_port")
+        return self
+
+
+_DEMO_NETWORKS = tuple(ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+
+
+class DevDestination(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    scheme: Literal["http"]
+    host: Literal["webhook", "127.0.0.1", "::1"]
+    port: int = Field(ge=9000, le=9000)
+    addresses: tuple[str, ...] = Field(min_length=1)
+
+    @field_validator("addresses", mode="before")
+    @classmethod
+    def freeze_addresses(cls, value: object) -> object:
+        return tuple(value) if isinstance(value, list) else value
+
+    @model_validator(mode="after")
+    def validate_pins(self) -> Self:
+        if self.host != "webhook":
+            if self.addresses != (self.host,):
+                raise ValueError("invalid_loopback_pin")
+            return self
+        if len(set(self.addresses)) != len(self.addresses):
+            raise ValueError("duplicate_pin")
+        for item in self.addresses:
+            addr = ip_address(item)
+            if "%" in item or str(addr) != item or not any(addr in network for network in _DEMO_NETWORKS):
+                raise ValueError("invalid_demo_pin")
+        return self
+
+
+def _unique_keys(items: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate_key")
+    return result
+
+
 class WebhookWorkerSettings(BaseSettings):
-    model_config = _config("WEBHOOK_WORKER_")
+    model_config = SettingsConfigDict(**_config("WEBHOOK_WORKER_"), hide_input_in_errors=True, frozen=True)
+
+    extra_ports: Annotated[tuple[ExtraPort, ...], NoDecode] = ()
+    dev_destinations: Annotated[tuple[DevDestination, ...], NoDecode] = ()
+
+    @field_validator("extra_ports", "dev_destinations", mode="before")
+    @classmethod
+    def parse_rules(cls, value: object) -> object:
+        if isinstance(value, str):
+            value = json.loads(value, object_pairs_hook=_unique_keys)
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("invalid_policy")
+        return value
+
+    @model_validator(mode="after")
+    def unique_rules(self) -> Self:
+        if len(set(self.extra_ports)) != len(self.extra_ports) or len({d.host for d in self.dev_destinations}) != len(
+            self.dev_destinations
+        ):
+            raise ValueError("duplicate_rule")
+        return self
 
     poll_interval: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     concurrency: int = Field(default=5, ge=1)

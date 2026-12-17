@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager, suppress
 from time import monotonic
 from uuid import uuid4
 
-import httpx
+from pydantic_settings import SettingsError
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
@@ -25,6 +25,7 @@ from app.repositories.webhook_deliveries import (
     dispatch_payload,
 )
 from app.services.webhook import DeliveryResult, WebhookNotifier
+from app.services.webhook_transport import SecureSender, resolving
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ DB_OPERATION_DEADLINE = 5.0
 def configure_worker_logging() -> None:
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def create_worker_engine(postgres: PostgresSettings, concurrency: int) -> AsyncEngine:
@@ -98,11 +100,17 @@ class WebhookWorker:
             return True
 
         started = monotonic()
+        phase = resolving.set(False)
         try:
             async with asyncio.timeout(self._config.attempt_deadline):
                 result = await self._notifier.send(request)
         except TimeoutError:
-            result = DeliveryResult(WebhookOutcome.UNKNOWN, "http_attempt_deadline")
+            if resolving.get():
+                result = DeliveryResult(WebhookOutcome.UNSUCCESSFUL, "dns_timeout")
+            else:
+                result = DeliveryResult(WebhookOutcome.UNKNOWN, "http_attempt_deadline")
+        finally:
+            resolving.reset(phase)
 
         return await self._persist(reservation, result, monotonic() - started)
 
@@ -148,7 +156,10 @@ class WebhookWorker:
 
 
 async def main() -> None:
-    config = WebhookWorkerSettings()
+    try:
+        config = WebhookWorkerSettings()
+    except (ValueError, SettingsError):
+        raise RuntimeError("invalid webhook worker configuration") from None
     config.validate_compatibility(settings.postgres, settings.webhook)
     engine = create_worker_engine(settings.postgres, config.concurrency)
     stop = asyncio.Event()
@@ -159,13 +170,16 @@ async def main() -> None:
 
     previous_handlers = {sig: signal.signal(sig, request_shutdown) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(settings.webhook.timeout)) as client:
+        sender = SecureSender(config, settings.webhook.timeout)
+        try:
             worker = WebhookWorker(
                 async_sessionmaker(engine, expire_on_commit=False, autoflush=False),
-                WebhookNotifier(client, settings.webhook),
+                WebhookNotifier(sender, settings.webhook),
                 config,
             )
             await worker.run(stop)
+        finally:
+            sender.close()
     finally:
         for sig, previous in previous_handlers.items():
             signal.signal(sig, previous)
