@@ -93,7 +93,15 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8000/api/v1/payments `
 
 ### Replay a request
 
-A valid request with the same `Idempotency-Key` returns HTTP `202`, the original payment ID, its current status and `X-Idempotent-Replay: true`. This applies when the valid request body differs. The replay creates neither a second payment nor a second outbox event.
+Retry a timed-out request with the same `Idempotency-Key` and equivalent payment details. The API returns HTTP `202`, the original payment ID, creation time, current status and `X-Idempotent-Replay: true`.
+
+**Breaking change in v1.** Reusing a key with different valid payment details now returns `409` without the replay header. For example, changing the amount or webhook URL for `order-1` returns the following response.
+
+```json
+{"detail":"Idempotency key already used with a different request"}
+```
+
+Neither outcome changes the original payment or creates another outbox event. Reconcile the original order before using a new key. Retrying automatically with a new key can create a duplicate payment. See [request equivalence](docs/domain/idempotency.md).
 
 ### Get a payment
 
@@ -124,7 +132,8 @@ curl -s "http://localhost:8000/api/v1/payments/$payment_id" \
 | Scenario | Response |
 |---|---|
 | New payment | `202` with `payment_id`, `status`, and `created_at` |
-| Replay | `202`, original `payment_id`, `X-Idempotent-Replay: true` |
+| Equivalent replay | `202`, original `payment_id`, `X-Idempotent-Replay: true` |
+| Same key with different valid details | `409`, no replay header |
 | Missing or invalid `X-API-Key` | `401` |
 | Missing `Idempotency-Key` or invalid body | `422` |
 | Payment not found | `404` |
@@ -169,7 +178,7 @@ A `2xx` response completes delivery once the worker persists the result. The def
 
 `POST /api/v1/payments` writes the payment and outbox event in one transaction. The relay locks eligible rows with `FOR UPDATE SKIP LOCKED`, publishes persistent messages and marks rows as published. An interruption between publication and commit can cause duplicate delivery. Events accumulate in the outbox during a broker outage and the relay retries publication.
 
-- **HTTP.** A database uniqueness constraint protects `idempotency_key`. The service handles concurrent creation through `IntegrityError` and returns the original payment with its current status.
+- **HTTP.** A database uniqueness constraint protects `idempotency_key`. Concurrent requests with the same key resolve against the committed payment. Equivalent requests replay its current status and conflicting requests receive `409`.
 - **Consumer.** A PostgreSQL row lock serializes processing for a payment through the emulator call and outcome commit. A terminal delivery skips processing. Loss of the transaction can allow another emulator call, including overlap if the previous call is still running. See [TD-001](docs/engineering/known-limitations.md).
 - Eligible new payments commit durable webhook work with the payment outcome. The webhook worker recovers due work independently of terminal payment redelivery.
 

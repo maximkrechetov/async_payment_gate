@@ -1,4 +1,3 @@
-import logging
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -6,14 +5,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.broker.topology import PAYMENTS_NEW_RK
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import IdempotencyConflictError, NotFoundError
 from app.db.models import Outbox, Payment
 from app.repositories.outbox import OutboxRepository
 from app.repositories.payments import PaymentRepository
 from app.schemas.events import PaymentCreatedEvent
 from app.schemas.payments import PaymentCreate
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -53,10 +50,18 @@ class PaymentService:
             await self._session.commit()
         except IntegrityError:
             await self._session.rollback()
-            existing = await self._payments.get_by_idempotency_key(idempotency_key)
-            if existing is None:
+            match = await self._payments.get_for_replay(idempotency_key, data.metadata)
+            if match is None:
                 raise
-            logger.info("Idempotency race resolved: %s", idempotency_key)
+            existing, metadata_matches = match
+            if (
+                existing.amount != data.amount
+                or existing.currency != data.currency
+                or existing.description != data.description
+                or existing.webhook_url != str(data.webhook_url)
+                or not metadata_matches
+            ):
+                raise IdempotencyConflictError("Idempotency key already used with a different request") from None
             return CreateResult(payment=existing, replayed=True)
 
         return CreateResult(payment=payment, replayed=False)
