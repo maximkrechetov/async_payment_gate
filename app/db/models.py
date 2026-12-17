@@ -49,6 +49,8 @@ class WebhookDeliveryState(StrEnum):
 
 
 class WebhookOutcome(StrEnum):
+    POLICY_REJECTED = "policy_rejected"
+    RESOLUTION_FAILED = "resolution_failed"
     SUCCESS = "success"
     UNSUCCESSFUL = "unsuccessful"
     UNKNOWN = "unknown"
@@ -123,7 +125,8 @@ class WebhookDelivery(Base):
             name="delay",
         ),
         CheckConstraint(
-            "last_outcome IS NULL OR last_outcome IN ('success','unsuccessful','unknown')",
+            "last_outcome IS NULL OR last_outcome IN "
+            "('success','unsuccessful','unknown','policy_rejected','resolution_failed')",
             name="outcome",
         ),
         CheckConstraint(
@@ -141,8 +144,9 @@ class WebhookDelivery(Base):
             "AND finished_at IS NOT NULL AND reserved_attempts >= 1 "
             "AND last_outcome IS NOT DISTINCT FROM 'success') OR "
             "(state = 'failed' AND available_at IS NULL AND owner_token IS NULL "
-            "AND finished_at IS NOT NULL AND reserved_attempts = max_attempts "
-            "AND last_outcome IS NOT NULL AND last_outcome IN ('unsuccessful','unknown'))",
+            "AND finished_at IS NOT NULL AND last_outcome IS NOT NULL AND "
+            "((reserved_attempts = max_attempts AND last_outcome IN ('unsuccessful','unknown')) OR "
+            "(reserved_attempts >= 1 AND last_outcome IN ('policy_rejected','resolution_failed'))))",
             name="shape",
         ),
         Index(

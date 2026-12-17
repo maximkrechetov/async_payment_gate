@@ -18,9 +18,11 @@ See the [architecture overview](docs/architecture/overview.md) for the data flow
 
 ```bash
 test -f .env || cp .env.example .env
-docker compose --profile demo up -d --build
-docker compose logs -f api outbox consumer webhook-worker webhook
+docker compose --profile demo up -d --build --scale webhook-worker=0
+docker compose --profile demo logs -f api outbox consumer webhook
 ```
+
+Start the worker in a separate terminal using the [explicit demo receiver pin](docs/development/local-setup.md#demo-worker). The examples below require this step. With default settings the worker rejects the private demo destination permanently on its first reservation.
 
 - Swagger: <http://localhost:8000/docs> (choose Authorize and enter `X-API-Key`).
 - RabbitMQ UI: <http://localhost:15672> (`app` / `app`).
@@ -131,7 +133,11 @@ Amounts are serialized as strings and stored as `NUMERIC(18,2)`. Currencies (`RU
 
 ## Webhook
 
-After a normal gateway outcome, the webhook worker sends a `POST` to the `webhook_url` supplied at payment creation.
+Before upgrading, follow the [worker drain and rollout procedure](docs/architecture/webhook-delivery.md). The enforcing worker requires migration `0003_webhook_destination_policy` and the locked `httpcore==1.0.9` backend. Keep delivery paused during rollback unless an enforcing worker is available.
+
+The worker permits global unicast HTTP/80 and HTTPS/443 by default. It checks every resolved address before connecting, rejects URL credentials and mixed DNS answers, disables redirects and implicit proxies, and verifies HTTPS certificates. The API still accepts syntactically valid URLs. A blocked destination consumes one reservation and ends delivery immediately. See [configuration](docs/operations/configuration.md#worker-destination-policy).
+
+After a normal gateway outcome, the webhook worker checks the stored `webhook_url` on each reservation and sends a `POST` only if the destination passes.
 
 ```json
 {"payment_id":"6f1c…","status":"succeeded","amount":"199.90","currency":"RUB",
@@ -157,7 +163,7 @@ def verify_signature(secret: str, raw_body: bytes, signature_header: str) -> boo
     return hmac.compare_digest(expected, received)
 ```
 
-A `2xx` response completes delivery once the worker persists the result. The default budget is three reservations with minimum retry delays of 1s and 2s (`WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_BASE_DELAY`). For new jobs, `webhook_attempts` counts durable reservations, including a slot spent before POST if the worker crashes. A `failed` webhook means the service exhausted its budget without recording confirmed success. The receiver may still have processed a request. Receivers should deduplicate by payment ID. See [webhook delivery](docs/architecture/webhook-delivery.md).
+A `2xx` response completes delivery once the worker persists the result. The default budget is three reservations with minimum retry delays of 1s and 2s (`WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_BASE_DELAY`). For new jobs, `webhook_attempts` counts durable reservations, including a slot spent before POST if the worker crashes. A `failed` webhook means delivery ended without durable confirmation after exhaustion, policy rejection or definitive absence of address records. The receiver may still have processed a request. Receivers should deduplicate by payment ID. See [webhook delivery](docs/architecture/webhook-delivery.md).
 
 ## Delivery semantics
 

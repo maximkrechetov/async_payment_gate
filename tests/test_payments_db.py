@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import socket
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
@@ -22,6 +23,8 @@ from app.services.gateway import ChargeResult, PaymentGatewayEmulator
 from app.services.payments import PaymentService
 from app.services.processing import InvalidPaymentAttempt, PaymentProcessor
 from app.services.webhook import WebhookNotifier
+from app.services.webhook_destination import Resolver
+from app.services.webhook_transport import SecureSender
 from app.webhook_worker import WebhookWorker, configure_worker_logging
 
 pytestmark = pytest.mark.integration
@@ -48,7 +51,7 @@ def gateway() -> PaymentGatewayEmulator:
 async def notifier(handler):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
-        yield WebhookNotifier(client, WebhookSettings(base_delay=0.0, max_attempts=3, timeout=1.0))
+        yield WebhookNotifier(client.post, WebhookSettings(base_delay=0.0, max_attempts=3, timeout=1.0))
     finally:
         await client.aclose()
 
@@ -679,6 +682,66 @@ async def test_worker_log_omits_webhook_url(session_factory, caplog, monkeypatch
             client_logger.setLevel(previous_level)
     assert "synthetic-secret-marker" not in caplog.text
     assert "attempt=1 outcome=unsuccessful" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("phase", "outcome", "code"),
+    [
+        ("dns", "unsuccessful", "dns_timeout"),
+        ("http", "unknown", "http_attempt_deadline"),
+        ("temporary", "unsuccessful", "dns_unavailable"),
+        ("permanent", "resolution_failed", "dns_no_address"),
+        ("denied", "policy_rejected", "destination_blocked"),
+    ],
+)
+async def test_worker_destination_outcomes(engine, session_factory, monkeypatch, phase, outcome, code) -> None:
+    async with session_factory() as setup:
+        payment = await make_payment(setup, metadata={"force": "succeed"})
+        await PaymentProcessor(setup, gateway()).handle(PaymentCreatedEvent(payment_id=payment.id))
+
+    entered = asyncio.Event()
+    calls = []
+
+    async def lookup(self, host, port):
+        assert engine.pool.checkedout() == 0
+        entered.set()
+        if phase == "dns":
+            await asyncio.Event().wait()
+        if phase == "temporary":
+            raise socket.gaierror(socket.EAI_AGAIN, "sensitive-marker")
+        if phase == "permanent":
+            raise socket.gaierror(socket.EAI_NODATA, "sensitive-marker")
+        ip = "127.0.0.1" if phase == "denied" else "8.8.8.8"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port))]
+
+    async def intercepted_post(self, *args, **kwargs):
+        assert engine.pool.checkedout() == 0
+        calls.append(1)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(Resolver, "lookup", lookup)
+    monkeypatch.setattr(socket, "EAI_NODATA", -12345, raising=False)
+    monkeypatch.setattr(httpx.AsyncClient, "post", intercepted_post)
+    config = WebhookWorkerSettings(attempt_deadline=0.25)
+    sender = SecureSender(config, timeout=0.25)
+    worker = WebhookWorker(session_factory, WebhookNotifier(sender, WebhookSettings(timeout=0.25)), config)
+    try:
+        async with asyncio.timeout(5):
+            assert await worker.run_once()
+            assert entered.is_set() and len(calls) == int(phase == "http")
+            terminal = phase in {"permanent", "denied"}
+            if terminal:
+                assert not await worker.run_once()
+    finally:
+        sender.close()
+    async with session_factory() as verify:
+        job = await verify.get(WebhookDelivery, payment.id)
+        stored = await verify.get(Payment, payment.id)
+        assert job.last_outcome == outcome and stored.webhook_error == code
+        assert stored.webhook_status == (WebhookStatus.FAILED if terminal else WebhookStatus.PENDING)
+        assert stored.status == PaymentStatus.SUCCEEDED
+        assert stored.webhook_attempts == job.reserved_attempts == 1
+        assert job.max_attempts > 1 and job.owner_token is None
 
 
 async def test_enum_schema_parity(session) -> None:

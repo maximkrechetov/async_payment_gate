@@ -222,7 +222,7 @@ async def test_consumer_infrastructure_disposition(
             httpx.AsyncClient(transport=httpx.MockTransport(send_webhook)) as client,
             broker,
         ):
-            notifier = WebhookNotifier(client, WebhookSettings())
+            notifier = WebhookNotifier(client.post, WebhookSettings())
             worker = WebhookWorker(session_factory, notifier, WebhookWorkerSettings())
             await broker.start()
             await broker.publish(
@@ -364,7 +364,7 @@ async def test_consumer_connection_close_redelivers_before_ack(rabbit, channel, 
     monkeypatch.setattr(handlers, "publisher", publisher)
     try:
         async with asyncio.timeout(12), httpx.AsyncClient(transport=httpx.MockTransport(webhook)) as client:
-            notifier = WebhookNotifier(client, WebhookSettings())
+            notifier = WebhookNotifier(client.post, WebhookSettings())
             worker = WebhookWorker(session_factory, notifier, WebhookWorkerSettings())
             first_broker = RabbitBroker(rabbit)
             first_broker.include_router(handlers.router)
@@ -462,7 +462,7 @@ async def test_consumer_concurrent_logical_attempts(rabbit, channel, session_fac
             httpx.AsyncClient(transport=httpx.MockTransport(webhook)) as client,
             broker,
         ):
-            notifier = WebhookNotifier(client, WebhookSettings())
+            notifier = WebhookNotifier(client.post, WebhookSettings())
             worker = WebhookWorker(session_factory, notifier, WebhookWorkerSettings())
             await broker.start()
             try:

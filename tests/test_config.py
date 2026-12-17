@@ -91,3 +91,30 @@ def test_webhook_backoff_ceiling_and_overflow_protection() -> None:
         WebhookSettings(max_attempts=MAX_RESERVED_ATTEMPTS + 1).validate_retry_policy()
     with pytest.raises(ValueError, match="finite and nonnegative"):
         WebhookSettings(base_delay=float("nan")).validate_retry_policy()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '[{"scheme":"http","port":80}]',
+        '[{"scheme":"http","port":"9000"}]',
+        '[{"scheme":"https","port":0}]',
+        '[{"scheme":"http","port":9000,"port":9001}]',
+        '[{"scheme":"http","port":9000},{"scheme":"http","port":9000}]',
+        '[{"scheme":"https","port":9000,"other":true}]',
+    ],
+)
+def test_invalid_worker_ports(monkeypatch, value):
+    monkeypatch.setenv("WEBHOOK_WORKER_EXTRA_PORTS", value)
+    with pytest.raises(ValidationError):
+        WebhookWorkerSettings()
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "8.8.8.8", "10.0.0.0/8", "::ffff:10.1.1.1", "fc00::1%eth0", "*"])
+def test_invalid_worker_pins(monkeypatch, address):
+    monkeypatch.setenv(
+        "WEBHOOK_WORKER_DEV_DESTINATIONS",
+        f'[{{"scheme":"http","host":"webhook","port":9000,"addresses":["{address}"]}}]',
+    )
+    with pytest.raises(ValidationError):
+        WebhookWorkerSettings()
