@@ -11,7 +11,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from sqlalchemy import func, select, text, update
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import ArgumentError, DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import GatewaySettings, WebhookSettings, WebhookWorkerSettings, settings
@@ -394,9 +394,10 @@ async def test_interrupted_processing_releases_lock(session_factory, monkeypatch
             assert persisted.status is PaymentStatus.SUCCEEDED
 
 
+@pytest.mark.parametrize("error", [TimeoutError, RuntimeError, ArgumentError])
 @pytest.mark.parametrize("server_committed", [True, False])
 async def test_unknown_commit_outcome_is_resolved_on_redelivery(
-    session_factory, monkeypatch, server_committed: bool
+    session_factory, monkeypatch, server_committed: bool, error
 ) -> None:
     async with session_factory() as setup:
         payment_id = (await make_payment(setup, metadata={"force": "succeed"})).id
@@ -408,15 +409,26 @@ async def test_unknown_commit_outcome_is_resolved_on_redelivery(
             calls += 1
             return await super().charge(payment)
 
-    async with session_factory() as owner, session_factory() as fresh:
+    async with asyncio.timeout(30), session_factory() as owner, session_factory() as fresh:
         actual_commit = owner.commit
+        locked_reads = 0
+        actual_get = owner.get
+
+        async def observe_get(*args, **kwargs):
+            nonlocal locked_reads
+            row = await actual_get(*args, **kwargs)
+            if kwargs.get("with_for_update") and kwargs.get("populate_existing"):
+                locked_reads += 1
+            return row
+
+        monkeypatch.setattr(owner, "get", observe_get)
 
         async def lose_commit_reply() -> None:
             if server_committed:
                 await actual_commit()
             else:
                 await owner.flush()
-            raise TimeoutError("simulated missing commit response")
+            raise error("simulated missing commit response")
 
         monkeypatch.setattr(owner, "commit", lose_commit_reply)
         controlled = CountingGateway(GatewaySettings(min_delay=0, max_delay=0))
@@ -424,11 +436,13 @@ async def test_unknown_commit_outcome_is_resolved_on_redelivery(
         if server_committed:
             assert not await PaymentProcessor(owner, controlled).handle(event)
         else:
-            with pytest.raises(TimeoutError):
+            with pytest.raises(error):
                 await PaymentProcessor(owner, controlled).handle(event)
             rolled_back = await fresh.get(Payment, payment_id)
             assert rolled_back is not None and rolled_back.status is PaymentStatus.PENDING
             assert await fresh.get(WebhookDelivery, payment_id) is None
+        assert locked_reads == 2
+        assert not owner.in_transaction()
         await PaymentProcessor(fresh, controlled).handle(event)
         persisted = await fresh.get(Payment, payment_id)
         assert persisted is not None
@@ -436,6 +450,59 @@ async def test_unknown_commit_outcome_is_resolved_on_redelivery(
         assert persisted.webhook_status is WebhookStatus.PENDING
         assert await fresh.get(WebhookDelivery, payment_id) is not None
         assert calls == (1 if server_committed else 2)
+
+
+@pytest.mark.parametrize("failed_read", [False, True])
+@pytest.mark.parametrize("pending", [False, True])
+async def test_commit_signal_cannot_authorize_gateway_retry(
+    session_factory, monkeypatch, failed_read: bool, pending: bool
+) -> None:
+    from app.broker.handlers import _failure_reason
+
+    async with session_factory() as setup:
+        payment_id = (await make_payment(setup)).id
+    calls = []
+
+    class Gateway(PaymentGatewayEmulator):
+        async def charge(self, payment: Payment) -> ChargeResult:
+            calls.append(payment.attempts)
+            if pending:
+                raise GatewayUnavailable("controlled outage")
+            return ChargeResult(True, "controlled")
+
+    async with asyncio.timeout(30), session_factory() as owner, session_factory() as observer:
+        commit = owner.commit
+
+        async def uncertain_commit() -> None:
+            await commit()
+            if failed_read:
+
+                async def fail_get(*args, **kwargs):
+                    raise ArgumentError("read failure")
+
+                monkeypatch.setattr(owner, "get", fail_get)
+            raise GatewayUnavailable("misleading commit signal")
+
+        monkeypatch.setattr(owner, "commit", uncertain_commit)
+        gateway = Gateway(GatewaySettings())
+        processor = PaymentProcessor(owner, gateway)
+        event = PaymentCreatedEvent(payment_id=payment_id)
+        if pending or failed_read:
+            with pytest.raises(ArgumentError if failed_read else GatewayUnavailable) as failure:
+                await processor.handle(event)
+            assert _failure_reason(failure.value, processor.failure_origin) == (
+                "reconciliation_unknown" if failed_read else "commit_unknown"
+            )
+        else:
+            assert not await processor.handle(event)
+        assert not owner.in_transaction()
+        stored = await observer.get(Payment, payment_id, with_for_update=True)
+        assert stored.attempts == 1
+        assert stored.status is (PaymentStatus.PENDING if pending else PaymentStatus.SUCCEEDED)
+        assert (await observer.get(WebhookDelivery, payment_id) is None) is pending
+        if not pending:
+            assert not await PaymentProcessor(observer, gateway).handle(event)
+        assert calls == [1]
 
 
 async def test_stranded_webhook_recovers_after_terminal_commit(session_factory, monkeypatch) -> None:

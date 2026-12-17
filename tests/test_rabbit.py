@@ -1,6 +1,11 @@
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import timedelta
+from typing import Any
+from unittest.mock import AsyncMock
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import aio_pika
@@ -8,8 +13,11 @@ import httpx
 import pytest
 from aio_pika.abc import HeadersType
 from aio_pika.exchange import Exchange
+from faststream.exceptions import AckMessage
 from faststream.rabbit import RabbitBroker
+from faststream.rabbit.message import RabbitMessage
 from sqlalchemy import select, text
+from sqlalchemy.exc import ArgumentError
 
 from app.broker import handlers
 from app.broker.publisher import INFRA_RETRY_HEADER, PaymentEventPublisher, RetryPublicationError
@@ -24,8 +32,9 @@ from app.broker.topology import (
 )
 from app.core.config import GatewaySettings, WebhookSettings, WebhookWorkerSettings, settings
 from app.core.exceptions import GatewayUnavailable
-from app.db.models import Outbox, OutboxStatus, Payment, PaymentStatus
+from app.db.models import Outbox, OutboxStatus, Payment, PaymentStatus, WebhookDelivery
 from app.outbox_worker import publish_batch
+from app.repositories.webhook_deliveries import enqueue_delivery
 from app.schemas.events import PaymentCreatedEvent
 from app.schemas.payments import PaymentCreate
 from app.services.gateway import ChargeResult, PaymentGatewayEmulator
@@ -158,6 +167,110 @@ async def test_consumer_gateway_retries_ack_then_reject(rabbit, channel, session
         assert payment is not None
         assert payment.status is PaymentStatus.FAILED
         assert payment.attempts == 3
+
+
+@pytest.mark.parametrize(
+    ("fault", "consumed"), [(RuntimeError, 1), (AckMessage, 1), (ArgumentError, 1), (RuntimeError, 3)]
+)
+async def test_post_charge_failure_handoff(rabbit, channel, session_factory, monkeypatch, caplog, fault, consumed):
+    from app.services import processing
+
+    async with session_factory() as session:
+        payment_id = (
+            await PaymentService(session).create(
+                PaymentCreate(amount="10.00", currency="EUR", webhook_url="http://receiver.test/hook"),
+                str(uuid4()),
+            )
+        ).payment.id
+    event = PaymentCreatedEvent(payment_id=payment_id)
+    calls = []
+    actions: list[str | tuple[bool, int, float]] = []
+    first = asyncio.Event()
+    release = asyncio.Event()
+    done = asyncio.Event()
+
+    class Gateway(PaymentGatewayEmulator):
+        async def charge(self, payment):
+            calls.append(payment.attempts)
+            return ChargeResult(True, "controlled")
+
+    def fail_once(*args):
+        if len(calls) == 1:
+            raise fault() if fault is AckMessage else fault("private-sentinel")
+        enqueue_delivery(*args)
+
+    class Publisher(PaymentEventPublisher):
+        async def publish_retry(self, retry, *, count, delay):
+            actions.append((retry == event, count, delay))
+            first.set()
+            await asyncio.wait_for(release.wait(), 10)
+            await super().publish_retry(retry, count=count, delay=delay)
+            actions.append("confirmed")
+
+    def observe(method: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+        async def settle(message: RabbitMessage, **kwargs: Any) -> None:
+            await method(message, **kwargs)
+            actions.append(method.__name__)
+            first.set()
+            if len(calls) == 2:
+                done.set()
+
+        return settle
+
+    for method in (RabbitMessage.ack, RabbitMessage.reject):
+        monkeypatch.setattr(RabbitMessage, method.__name__, observe(method))
+    monkeypatch.setattr(processing, "enqueue_delivery", fail_once)
+    monkeypatch.setattr("app.db.session.ConsumerSessionFactory", session_factory)
+    monkeypatch.setattr(handlers, "get_gateway", lambda: Gateway(GatewaySettings()))
+    publisher = Publisher(rabbit)
+    monkeypatch.setattr(handlers, "publisher", publisher)
+    broker = RabbitBroker(rabbit)
+    broker.include_router(handlers.router)
+    try:
+        async with asyncio.timeout(30), broker:
+            await broker.start()
+            await broker.publish(
+                event,
+                exchange=PAYMENTS_EXCHANGE,
+                routing_key=PAYMENTS_NEW_RK,
+                persist=True,
+                headers={INFRA_RETRY_HEADER: consumed},
+            )
+            await first.wait()
+            async with session_factory() as observer:
+                payment = await observer.get(Payment, payment_id, with_for_update=True)
+                assert (payment.status, payment.attempts) == (PaymentStatus.PENDING, 0)
+                assert await observer.get(WebhookDelivery, payment_id) is None
+            release.set()
+            if consumed == 3:
+                assert actions == ["reject"]
+                dead = await wait_message(channel, DLQ.name)
+                assert PaymentCreatedEvent.model_validate_json(dead.body) == event
+                assert dead.headers[INFRA_RETRY_HEADER] == 3
+                assert dead.headers["x-death"][0]["reason"] == "rejected"
+                await dead.ack()
+            else:
+                assert actions == [(True, 2, 4)]
+                await done.wait()
+    finally:
+        await publisher.aclose()
+    if consumed == 3:
+        assert calls == [1]
+        assert actions == ["reject"]
+    else:
+        assert actions == [(True, 2, 4), "confirmed", "ack", "ack"]
+        assert calls == [1, 1]
+    assert "private-sentinel" not in caplog.text
+    async with session_factory() as observer:
+        payment = await observer.get(Payment, payment_id)
+        if consumed == 3:
+            assert (payment.status, payment.attempts) == (PaymentStatus.PENDING, 0)
+            assert await observer.get(WebhookDelivery, payment_id) is None
+        else:
+            assert (payment.status, payment.attempts) == (PaymentStatus.SUCCEEDED, 1)
+            assert await observer.get(WebhookDelivery, payment_id) is not None
+    for queue in (PAYMENTS_NEW_QUEUE, RETRY_QUEUE, DLQ):
+        assert await (await channel.get_queue(queue.name)).get(fail=False, timeout=2) is None
 
 
 @pytest.mark.parametrize("scenario", ["same_attempt", "invalid_header", "publisher_outage"])
@@ -317,6 +430,140 @@ async def test_retry_publisher_retires_connection_on_delayed_confirmation(rabbit
             await delivered.ack()
     finally:
         await publisher.aclose()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_double_cleanup_channel_redelivery(
+    rabbit, rabbit_container, channel, session_factory, monkeypatch, caplog, committed
+) -> None:
+    async with session_factory() as session:
+        payment_id = (
+            await PaymentService(session).create(
+                PaymentCreate(amount="10.00", currency="EUR", webhook_url="http://receiver.test/hook"),
+                str(uuid4()),
+            )
+        ).payment.id
+    event = PaymentCreatedEvent(payment_id=payment_id)
+    message_id = str(uuid4())
+    calls: list[int] = []
+    failures: list[str] = []
+    settlements: list[str] = []
+    cleanup_attempted = asyncio.Event()
+    recovered = asyncio.Event()
+    # Alembic's fileConfig disables application loggers in this test process.
+    monkeypatch.setattr(handlers.logger, "disabled", False)
+    publish = AsyncMock()
+    monkeypatch.setattr(handlers.publisher, "publish_retry", publish)
+
+    class Gateway(PaymentGatewayEmulator):
+        async def charge(self, payment: Payment) -> ChargeResult:
+            calls.append(payment.attempts)
+            if not committed and len(calls) == 1:
+                failures.append("charge")
+                raise RuntimeError("private-charge")
+            return ChargeResult(True, "controlled")
+
+    @asynccontextmanager
+    async def consumer_session():
+        async with session_factory() as owner:
+            if not failures:
+                commit = owner.commit
+
+                async def lose_reply() -> None:
+                    await commit()
+                    failures.append("commit")
+                    raise RuntimeError("private-commit")
+
+                async def fail_rollback() -> None:
+                    failures.append("rollback")
+                    raise RuntimeError("private-rollback")
+
+                async def fail_invalidate() -> None:
+                    failures.append("invalidate")
+                    cleanup_attempted.set()
+                    raise RuntimeError("private-invalidate")
+
+                if committed:
+                    monkeypatch.setattr(owner, "commit", lose_reply)
+                monkeypatch.setattr(owner, "rollback", fail_rollback)
+                monkeypatch.setattr(owner, "invalidate", fail_invalidate)
+            yield owner
+
+    def observe(method: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+        async def settle(message: RabbitMessage, **kwargs: Any) -> None:
+            await method(message, **kwargs)
+            settlements.append(method.__name__)
+            recovered.set()
+
+        return settle
+
+    for method in (RabbitMessage.ack, RabbitMessage.nack, RabbitMessage.reject):
+        monkeypatch.setattr(RabbitMessage, method.__name__, observe(method))
+    monkeypatch.setattr(handlers, "get_gateway", lambda: Gateway(GatewaySettings()))
+    monkeypatch.setattr("app.db.session.ConsumerSessionFactory", consumer_session)
+    broker = RabbitBroker(rabbit)
+    broker.include_router(handlers.router)
+    parsed = urlparse(rabbit)
+    port = rabbit_container.get_exposed_port(15672)
+    url = f"http://{parsed.hostname}:{port}/api/queues/%2F/{PAYMENTS_NEW_QUEUE.name}"
+    assert parsed.username and parsed.password
+    async with asyncio.timeout(45):
+        async with broker:
+            await broker.start()
+            subscriber = broker.subscribers[0]
+            assert hasattr(subscriber, "channel")
+            consumer_channel = await broker.config.channel_manager.get_channel(subscriber.channel)
+            await broker.publish(
+                event,
+                exchange=PAYMENTS_EXCHANGE,
+                routing_key=PAYMENTS_NEW_RK,
+                message_id=message_id,
+                headers={INFRA_RETRY_HEADER: 2},
+                persist=True,
+            )
+            await cleanup_attempted.wait()
+            async with httpx.AsyncClient(trust_env=False, auth=(parsed.username, parsed.password)) as client:
+                while True:
+                    response = await client.get(url)
+                    response.raise_for_status()
+                    state = response.json()
+                    if settlements or (state.get("messages_unacknowledged") == 1 and state.get("messages_ready") == 0):
+                        break
+                    await asyncio.sleep(0.2)
+            assert failures == (
+                ["commit", "rollback", "rollback", "invalidate"] if committed else ["charge", "rollback", "invalidate"]
+            )
+            assert not consumer_channel.is_closed
+            publish.assert_not_awaited()
+            assert not settlements
+            assert "cleanup_failed" in caplog.text
+            assert "private-" not in caplog.text
+            assert calls == [1]
+            async with session_factory() as observer:
+                stored = await observer.get(Payment, payment_id, with_for_update=True)
+                assert stored.status is (PaymentStatus.SUCCEEDED if committed else PaymentStatus.PENDING)
+                assert stored.attempts == int(committed)
+                assert (await observer.get(WebhookDelivery, payment_id) is not None) is committed
+            await consumer_channel.close()
+            redelivery = await wait_message(channel, PAYMENTS_NEW_QUEUE.name)
+            assert redelivery.redelivered and redelivery.message_id == message_id
+            assert redelivery.headers[INFRA_RETRY_HEADER] == 2
+            assert PaymentCreatedEvent.model_validate_json(redelivery.body) == event
+            await redelivery.nack(requeue=True)  # Test observer releases the verified copy.
+        second = RabbitBroker(rabbit)
+        second.include_router(handlers.router)
+        async with second:
+            await second.start()
+            await recovered.wait()
+        assert settlements == ["ack"]
+        publish.assert_not_awaited()
+        assert calls == ([1] if committed else [1, 1])
+        async with session_factory() as observer:
+            stored = await observer.get(Payment, payment_id)
+            assert (stored.status, stored.attempts) == (PaymentStatus.SUCCEEDED, 1)
+            assert await observer.get(WebhookDelivery, payment_id) is not None
+        for queue in (PAYMENTS_NEW_QUEUE, RETRY_QUEUE, DLQ):
+            assert await (await channel.get_queue(queue.name)).get(fail=False, timeout=2) is None
 
 
 async def test_consumer_connection_close_redelivers_before_ack(rabbit, channel, session_factory, monkeypatch) -> None:

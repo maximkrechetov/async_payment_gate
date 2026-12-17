@@ -8,9 +8,13 @@ Severity reflects potential production impact. Entries describe known limitation
 | TD-002 | Resolved in scope on 2026-12-16 | Eligible new success and business decline commit webhook intent atomically. The independent worker recovers due work within the durable reservation budget. Unknown delivery and possible duplicate POST remain accepted. Historical rows and technical exhaustion remain outside recovery. See the [completed plan and rollback requirements](../plans/completed/2026-12-15-td-002-webhook-delivery-reliability.md). |
 | TD-003 | Resolved in scope on 2026-12-17 | [ADR-0006](../decisions/ADR-0006-webhook-destination-policy.md) restricts outgoing connections. Routing, transparent proxies, plain HTTP and trusted development pins remain operational risks. See the [completed plan](../plans/completed/2026-12-16-td-003-webhook-ssrf.md). |
 | TD-004 | Resolved on 2026-12-17 | [ADR-0007](../decisions/ADR-0007-idempotency-conflict.md) changes v1 in place. [Equivalent requests](../domain/idempotency.md) replay with 202. Different valid details under the same key return 409. See the [verification record](../plans/completed/2026-12-17-td-004-idempotency.md). |
-| TD-005 | Medium: broad exception retry | `app/broker/handlers.py`: broad catch; assess permanent vs transient failures and actual ACK behavior |
+| TD-005 | Resolved in scope on 2026-12-17 | [ADR-0008](../decisions/ADR-0008-consumer-failure-classification.md) classifies processing errors by origin and reconciles ambiguous commits. Unknown failures and ArgumentError can consume bounded retries. Failed rollback plus failed invalidation leaves an unsettled delivery until channel closure. See the [completed plan](../plans/completed/2026-12-17-td-005-retry-policy.md). |
 | TD-006 | Medium: unbounded outbox retry | `app/outbox_worker.py`: no attempt limit; assess poison rows and operational alerting |
 | TD-007 | Documentation drift (resolved in M2) | The README now identifies health endpoints as unauthenticated and describes the webhook default as three total attempts. |
+
+## Deferred consumer publisher follow-up
+
+D2 remains open separately. In `app/broker/publisher.py`, publish_retry wraps a local model_dump_json failure as RetryPublicationError. The handler then spends transfer fallback slots before any send. A controlled TypeError at count zero caused four encodes, no exchange.publish calls and waits of 2, 4 and 8 seconds in the M1 probe. No naturally failing valid event was established. This publisher boundary is independent of processor classification. Verify pre-send evidence separately from earlier uncertain admissions before changing confirmed handoff.
 
 ## Outbox and webhook findings
 

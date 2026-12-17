@@ -1,3 +1,4 @@
+import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import cast
@@ -5,10 +6,11 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from faststream.exceptions import RejectMessage
+from faststream.exceptions import AckMessage, NackMessage, RejectMessage, SkipMessage
 from faststream.rabbit import RabbitMessage
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -72,6 +74,10 @@ async def test_idempotency_key_required(bare_client: AsyncClient) -> None:
         ("database", {}, 1, [(1, 1, 2.0), (1, 1, 0.0)], False),
         ("database", {}, 2, [(1, 1, 2.0), (1, 1, 0.0), (1, 2, 0.0)], False),
         ("database", {"payment-infra-retry-v1": 3}, 0, [], True),
+        ("argument", {"payment-infra-retry-v1": 2}, 0, [(1, 3, 8.0)], False),
+        ("unknown", {"payment-infra-retry-v1": 2}, 0, [(1, 3, 8.0)], False),
+        ("unknown", {"payment-infra-retry-v1": 3}, 0, [], True),
+        ("unknown", {}, 2, [(1, 1, 2.0), (1, 1, 0.0), (1, 2, 0.0)], False),
         ("bad_attempt", {}, 0, [], True),
         ("invalid_header", {"payment-infra-retry-v1": True}, 0, [], True),
         ("invalid_header", {"payment-infra-retry-v1": None}, 0, [], True),
@@ -91,14 +97,23 @@ async def test_handler_retry_policy(monkeypatch, outcome, metadata, fail_publish
     delays: list[float] = []
 
     class Processor:
+        failure_origin = "other"
+        cleanup_failed = False
+
         async def handle(self, event):
             if outcome == "invalid_header":
                 pytest.fail("Invalid retry metadata reached the payment processor")
             if outcome == "database":
                 raise TimeoutError
+            if outcome == "unknown":
+                raise RuntimeError("private-sentinel")
+            if outcome == "argument":
+                raise ArgumentError("private-sentinel")
             if outcome == "gateway":
+                self.failure_origin = "committed_gateway_retry"
                 raise GatewayUnavailable("gateway unavailable")
             if outcome == "bad_attempt":
+                self.failure_origin = "attempt_guard"
                 raise InvalidPaymentAttempt("invalid attempt")
             return outcome == "last_gateway"
 
@@ -126,3 +141,94 @@ async def test_handler_retry_policy(monkeypatch, outcome, metadata, fail_publish
     assert calls == expected
     expected_delays = [2.0, 4.0, 8.0][metadata.get("payment-infra-retry-v1", 0) :] if calls else []
     assert delays == expected_delays[: max(0, len(calls) - 1)]
+
+
+@pytest.mark.parametrize(
+    ("error", "origin", "expected"),
+    [
+        (ArgumentError, "other", "infrastructure_error"),
+        (ArgumentError, "gateway_call", "gateway_unknown"),
+        (ArgumentError, "reconciliation", "reconciliation_unknown"),
+        (ArgumentError, "commit_unknown", "commit_unknown"),
+        (TimeoutError, "gateway_call", "gateway_unknown"),
+        (ValueError, "attempt_guard", "processing_unknown"),
+        (TypeError, "other", "processing_unknown"),
+        (AckMessage, "other", "processing_unknown"),
+        (NackMessage, "other", "processing_unknown"),
+        (SkipMessage, "other", "processing_unknown"),
+        (RejectMessage, "other", "processing_unknown"),
+    ],
+)
+def test_failure_reason(error, origin, expected):
+    from app.broker.handlers import _failure_reason
+
+    assert _failure_reason(error(), origin) == expected
+
+
+@pytest.mark.parametrize("cancel_at", ["execute", "rollback", "invalidate"])
+async def test_cancellation_survives_cleanup_failure(monkeypatch, cancel_at):
+    from unittest.mock import AsyncMock
+
+    from app.broker import handlers
+
+    session = AsyncMock(spec=AsyncSession)
+    session.execute.side_effect = RuntimeError
+    session.rollback.side_effect = RuntimeError
+    session.invalidate.side_effect = RuntimeError
+    getattr(session, cancel_at).side_effect = asyncio.CancelledError
+    publish = AsyncMock()
+    monkeypatch.setattr(handlers.publisher, "publish_retry", publish)
+    with pytest.raises(asyncio.CancelledError):
+        await handlers.handle_payment_created(
+            PaymentCreatedEvent(payment_id=uuid4()), session, cast(RabbitMessage, SimpleNamespace(headers={}))
+        )
+    session.rollback.assert_awaited_once()
+    if cancel_at == "rollback":
+        session.invalidate.assert_not_awaited()
+    else:
+        session.invalidate.assert_awaited_once()
+    publish.assert_not_awaited()
+
+
+@pytest.mark.parametrize("consumed", [0, 3])
+async def test_double_cleanup_leaves_source_unsettled(monkeypatch, caplog, consumed):
+    from unittest.mock import AsyncMock
+
+    from app.broker import handlers
+    from app.broker.publisher import INFRA_RETRY_HEADER
+
+    session = AsyncMock(spec=AsyncSession)
+    original = RuntimeError("private-original")
+    session.execute.side_effect = original
+    session.rollback.side_effect = RuntimeError("private-rollback")
+    session.invalidate.side_effect = RuntimeError("private-invalidate")
+    publish = AsyncMock()
+    monkeypatch.setattr(handlers.publisher, "publish_retry", publish)
+    message = cast(RabbitMessage, SimpleNamespace(headers={INFRA_RETRY_HEADER: consumed}))
+    try:
+        with pytest.raises(SkipMessage) as skipped:
+            await handlers.handle_payment_created(PaymentCreatedEvent(payment_id=uuid4()), session, message)
+    finally:
+        session.execute.assert_awaited_once()
+        session.rollback.assert_awaited_once()
+        session.invalidate.assert_awaited_once()
+        publish.assert_not_awaited()
+    assert skipped.value.__context__ is original
+    assert "cleanup_failed" in caplog.text
+    assert "private-" not in caplog.text
+
+
+async def test_single_cleanup_failure_still_hands_off(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.broker import handlers
+
+    session = AsyncMock(spec=AsyncSession)
+    session.execute.side_effect = RuntimeError()
+    session.rollback.side_effect = RuntimeError()
+    publish = AsyncMock()
+    monkeypatch.setattr(handlers.publisher, "publish_retry", publish)
+    event = PaymentCreatedEvent(payment_id=uuid4())
+    await handlers.handle_payment_created(event, session, cast(RabbitMessage, SimpleNamespace(headers={})))
+    session.invalidate.assert_awaited_once()
+    publish.assert_awaited_once_with(event, count=1, delay=2)
