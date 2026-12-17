@@ -79,8 +79,9 @@ For analysis-only requests, do not modify files.
 
 - Persist payment and outbox event atomically; keep API independent of RabbitMQ.
 - Preserve unique idempotency keys and concurrent HTTP replay handling.
-- Existing replay returns the original payment with its current status, even
-  when the valid request body differs. Do not change this contract implicitly.
+- Equivalent validated requests replay the original payment with current status
+  (202). A different valid body under the same key returns 409 without a replay
+  header or new writes. Preserve ADR-0007 unless explicitly changed.
 - Preserve outbox polling with FOR UPDATE SKIP LOCKED and publication before
   marking events published. Account for duplicates after publication/commit failures.
 - Preserve durable topology, persistent messages and retry/DLQ routing.

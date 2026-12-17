@@ -11,7 +11,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from sqlalchemy import func, select, text, update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import GatewaySettings, WebhookSettings, WebhookWorkerSettings, settings
@@ -92,6 +92,20 @@ async def test_get_payment(api) -> None:
     assert got.json()["amount"] == "100.00"
     assert got.json()["metadata"] == {}
     assert (await api.get(f"/api/v1/payments/{uuid4()}", headers=HEADERS)).status_code == 404
+
+
+async def test_integrity_error_without_existing_key_is_reraised(session, monkeypatch) -> None:
+    failure = IntegrityError("insert outbox", {}, ValueError("unrelated constraint"))
+
+    def fail_insert(self, event):
+        raise failure
+
+    monkeypatch.setattr("app.repositories.outbox.OutboxRepository.add", fail_insert)
+    with pytest.raises(IntegrityError) as caught:
+        await PaymentService(session).create(PaymentCreate(**body()), "unrelated")
+    assert caught.value is failure
+    assert await session.scalar(select(func.count()).select_from(Payment)) == 0
+    assert await session.scalar(select(func.count()).select_from(Outbox)) == 0
 
 
 async def test_outbox_rollback_leaves_no_payment(session, monkeypatch) -> None:

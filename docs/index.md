@@ -11,6 +11,7 @@ Start with the README for setup and HTTP examples. Use these pages for detailed 
 - [decisions/ADR-0001-transactional-outbox](decisions/ADR-0001-transactional-outbox.md)
 - [decisions/ADR-0002-rabbitmq-retry](decisions/ADR-0002-rabbitmq-retry.md)
 - [decisions/ADR-0003-webhook-outcome](decisions/ADR-0003-webhook-outcome.md)
+- [ADR-0007: Payment idempotency conflicts](decisions/ADR-0007-idempotency-conflict.md)
 - [decisions/ADR-TEMPLATE](decisions/ADR-TEMPLATE.md)
 - [decisions/README](decisions/README.md)
 - [development/code-quality](development/code-quality.md)

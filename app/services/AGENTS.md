@@ -15,8 +15,9 @@
 - Commit payment and outbox together; do not publish from PaymentService.
 - Preserve rollback before looking up an existing idempotency key after
   IntegrityError. Re-raise when no matching payment exists.
-- Preserve CreateResult.replayed and the original payment on valid replays.
-- Do not introduce payload comparison or change replay semantics implicitly.
+- Preserve CreateResult.replayed and current status for equivalent requests.
+- Follow ADR-0007 for all five fields, including JSONB equality. Raise
+  IdempotencyConflictError for a different valid request under the same key.
 
 ## Processing and external effects
 

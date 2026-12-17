@@ -19,6 +19,25 @@ router = APIRouter(
     "",
     response_model=PaymentAccepted,
     status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        202: {
+            "headers": {
+                "X-Idempotent-Replay": {
+                    "description": "Present only for an equivalent retry. Returns the current payment status.",
+                    "schema": {"type": "string", "enum": ["true"]},
+                }
+            }
+        },
+        409: {
+            "description": "Idempotency key already used with a different request",
+            "content": {
+                "application/json": {
+                    "schema": {"type": "object", "required": ["detail"], "properties": {"detail": {"type": "string"}}},
+                    "example": {"detail": "Idempotency key already used with a different request"},
+                }
+            },
+        },
+    },
 )
 async def create_payment(
     data: PaymentCreate,

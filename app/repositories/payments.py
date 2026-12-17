@@ -1,3 +1,4 @@
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
@@ -13,8 +14,12 @@ class PaymentRepository:
     async def get(self, payment_id: UUID) -> Payment | None:
         return await self._session.get(Payment, payment_id)
 
-    async def get_by_idempotency_key(self, key: str) -> Payment | None:
-        return await self._session.scalar(select(Payment).where(Payment.idempotency_key == key))
+    async def get_for_replay(self, key: str, metadata: dict[str, Any]) -> tuple[Payment, bool] | None:
+        # JSONB equality distinguishes JSON booleans from numbers, unlike Python dict equality.
+        result = await self._session.execute(
+            select(Payment, Payment.meta == metadata).where(Payment.idempotency_key == key)
+        )
+        return result.tuples().one_or_none()
 
     def add(self, payment: Payment) -> None:
         self._session.add(payment)

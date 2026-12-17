@@ -372,6 +372,10 @@ async def test_description_is_stripped(api_client, auth_headers):
     payment_id = response.json()["payment_id"]
     detail = await api_client.get(f"{API}/{payment_id}", headers=auth_headers)
     assert detail.json()["description"] == "hello"
+    replay = await create_payment(api_client, auth_headers, key="strip", description="hello")
+    assert replay.status_code == 202
+    assert replay.json() == response.json()
+    assert replay.headers["X-Idempotent-Replay"] == "true"
 
 
 async def test_idempotent_replay_same_body(api_client, api_session, auth_headers):
@@ -394,11 +398,11 @@ async def test_idempotent_replay_canonical_body(api_client, api_session, auth_he
     first_payload = valid_body(
         amount="100.00",
         description=None,
-        metadata={"a": 1, "b": 2},
+        metadata={"a": 1, "b": [2, 3]},
     )
     second_payload = valid_body(
         amount="100.0",
-        metadata={"b": 2, "a": 1},
+        metadata={"b": [2, 3], "a": 1.0},
     )
     second_payload.pop("description")
 
@@ -416,11 +420,29 @@ async def test_idempotent_replay_canonical_body(api_client, api_session, auth_he
     assert first.status_code == second.status_code == 202
     assert first.json()["payment_id"] == second.json()["payment_id"]
     assert second.headers.get("X-Idempotent-Replay") == "true"
+    second_payload["metadata"]["b"] = [3, 2]
+    assert_conflict(await api_client.post(API, json=second_payload, headers=headers_with_key(auth_headers, key)))
     assert await counts(api_session) == (1, 1)
 
 
-@pytest.mark.parametrize("changed_body", [False, True])
-async def test_replay_returns_current_status(api_client, api_session, auth_headers, changed_body):
+def assert_conflict(response: Response) -> None:
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Idempotency key already used with a different request"}
+    assert "X-Idempotent-Replay" not in response.headers
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"amount": "250.00"},
+        {"currency": "USD"},
+        {"description": ""},
+        {"metadata": {"order_id": True}},
+        {"webhook_url": "http://receiver.test/hook?other=1"},
+        {"amount": "250.00", "currency": "USD", "description": "different valid request"},
+    ],
+)
+async def test_replay_returns_current_status(api_client, api_session, auth_headers, changes):
     key = "status-replay"
 
     created = await create_payment(api_client, auth_headers, key=key)
@@ -438,8 +460,9 @@ async def test_replay_returns_current_status(api_client, api_session, auth_heade
     )
     await api_session.commit()
 
-    changes = {"amount": "250.00", "currency": "USD", "description": "different valid request"} if changed_body else {}
-    replay = await create_payment(api_client, auth_headers, key=key, **changes)
+    assert_conflict(await create_payment(api_client, auth_headers, key=key, **changes))
+    replay = await create_payment(api_client, auth_headers, key=key)
+    assert replay.json()["created_at"] == created.json()["created_at"]
     assert replay.status_code == 202
     assert replay.json()["payment_id"] == str(payment_id)
     assert replay.json()["status"] == "succeeded"
@@ -452,6 +475,55 @@ async def test_replay_returns_current_status(api_client, api_session, auth_heade
     assert detail.json()["webhook_status"] == "delivered"
     assert detail.json()["amount"] == valid_body()["amount"]
     assert detail.json()["currency"] == valid_body()["currency"]
+    for field in ("description", "metadata", "webhook_url"):
+        assert detail.json()[field] == valid_body()[field]
+    assert await counts(api_session) == (1, 1)
+
+
+async def test_existing_key_requires_valid_authenticated_request(api_client, api_session, auth_headers):
+    key = "validation"
+    assert (await create_payment(api_client, auth_headers, key=key)).status_code == 202
+    invalid = await create_payment(api_client, auth_headers, key=key, amount="0")
+    assert invalid.status_code == 422
+    unauthorized = await create_payment(api_client, {"X-API-Key": "wrong"}, key=key, amount="1")
+    assert unauthorized.status_code == 401
+    assert await counts(api_session) == (1, 1)
+
+
+async def test_replay_normalization(api_client, api_session, auth_headers):
+    headers = headers_with_key(auth_headers, "normalized")
+    original = valid_body(description=None)
+    original.pop("metadata")
+    first = await api_client.post(API, json=original, headers=headers)
+    equivalent = valid_body(description=None, metadata={}, webhook_url="http://RECEIVER.TEST/hook")
+    second = await api_client.post(API, json=equivalent, headers=headers)
+    assert first.status_code == second.status_code == 202
+    assert first.json() == second.json()
+    assert second.headers["X-Idempotent-Replay"] == "true"
+    assert_conflict(await api_client.post(API, json={**equivalent, "description": ""}, headers=headers))
+    assert await counts(api_session) == (1, 1)
+
+
+async def test_concurrent_conflicting_requests(api_client, api_session, auth_headers):
+    barrier = asyncio.Barrier(2)
+
+    async def submit(amount: str) -> Response:
+        await barrier.wait()
+        return await create_payment(api_client, auth_headers, key="race-conflict", amount=amount)
+
+    amounts = ("100.00", "200.00")
+    async with asyncio.timeout(15):
+        responses = await asyncio.gather(*(submit(amount) for amount in amounts))
+    assert sorted(response.status_code for response in responses) == [202, 409]
+    for amount, response in zip(amounts, responses, strict=True):
+        if response.status_code == 409:
+            assert_conflict(response)
+            continue
+        assert "X-Idempotent-Replay" not in response.headers
+        payment_id = UUID(response.json()["payment_id"])
+        payment = await api_session.get(Payment, payment_id)
+        assert str(payment.amount) == amount
+        assert await api_session.scalar(select(Outbox.payment_id)) == payment_id
     assert await counts(api_session) == (1, 1)
 
 
@@ -463,6 +535,7 @@ async def test_concurrent_same_key_creates_one_payment(api_client, api_session, 
     responses = await asyncio.gather(*(api_client.post(API, json=payload, headers=headers) for _ in range(5)))
 
     assert all(response.status_code == 202 for response in responses)
+    assert sum(response.headers.get("X-Idempotent-Replay") == "true" for response in responses) == 4
     assert len({response.json()["payment_id"] for response in responses}) == 1
     assert await counts(api_session) == (1, 1)
 
@@ -578,6 +651,10 @@ async def test_openapi_contract(api_client):
     )
 
     post = spec["paths"][API]["post"]
+    assert "X-Idempotent-Replay" in post["responses"]["202"]["headers"]
+    assert post["responses"]["409"]["content"]["application/json"]["example"] == {
+        "detail": "Idempotency key already used with a different request"
+    }
     parameters = post.get("parameters", [])
     assert any(
         parameter.get("name") == "Idempotency-Key"
