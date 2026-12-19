@@ -1,9 +1,13 @@
+from datetime import UTC, datetime, timedelta
+from itertools import product
+
 import pytest
 from pydantic import ValidationError
 
 from app.core.config import (
     MAX_RESERVED_ATTEMPTS,
     MAX_WEBHOOK_BACKOFF,
+    OutboxSettings,
     PostgresSettings,
     Settings,
     WebhookSettings,
@@ -11,6 +15,100 @@ from app.core.config import (
     get_settings,
     webhook_retry_delay,
 )
+from app.core.retry import exponential_delay
+
+
+def test_outbox_defaults_and_precedence(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OUTBOX", raising=False)
+    assert Settings().outbox.model_dump() == {
+        "max_failures": 20,
+        "batch_size": 50,
+        "poll_interval": 1.0,
+        "base_delay": 1.0,
+        "max_delay": 60.0,
+    }
+    (tmp_path / ".env").write_text(
+        "OUTBOX_MAX_FAILURES=1\nOUTBOX_BATCH_SIZE=1\nOUTBOX_BASE_DELAY=1e-6\n"
+        "OUTBOX_POLL_INTERVAL=0.25\nOUTBOX_MAX_DELAY=31536000\n",
+        encoding="utf-8",
+    )
+    assert OutboxSettings(_env_file=None).max_failures == 20
+    assert Settings().outbox.max_failures == 1
+    monkeypatch.setenv("OUTBOX_MAX_FAILURES", "100")
+    config = Settings().outbox
+    assert (config.max_failures, config.batch_size) == (100, 1)
+    assert (config.base_delay, config.poll_interval, config.max_delay) == (1e-6, 0.25, 31_536_000)
+    explicit = OutboxSettings(max_failures=3, batch_size=2_147_483_647)
+    assert Settings(outbox=explicit).outbox.max_failures == 3
+    assert explicit.batch_size == 2_147_483_647
+
+
+@pytest.mark.parametrize("source", ["environment", "dotenv"])
+@pytest.mark.parametrize("value", ['{"max_failures":99}', "sensitive-malformed", ""])
+def test_outbox_parent_rejected_before_decode(source, value, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OUTBOX", raising=False)
+    monkeypatch.setenv("OUTBOX_MAX_FAILURES", "10")
+    if source == "dotenv":
+        (tmp_path / ".env").write_text(f"OuTBox={value}\n", encoding="utf-8")
+    else:
+        monkeypatch.setenv("OuTBox", value)
+    for model in (Settings, OutboxSettings):
+        with pytest.raises(ValueError, match="OUTBOX is unsupported") as caught:
+            model()
+        assert "sensitive" not in str(caught.value)
+
+
+@pytest.mark.parametrize("field", ["max_failures", "batch_size", "base_delay", "max_delay", "poll_interval"])
+def test_outbox_invalid_values(field, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OUTBOX", raising=False)
+    invalid: list[object] = [
+        None,
+        True,
+        False,
+        [],
+        0,
+        -1,
+        float("nan"),
+        float("inf"),
+        "",
+        "-1",
+        "nan",
+        "-inf",
+        "0",
+        "1_0",
+    ]
+    if field in {"max_failures", "batch_size"}:
+        invalid.extend([1.0, 1.5, "1.5", "1.0", "1e1", "+1", "１２", 101 if field == "max_failures" else 2_147_483_648])
+    else:
+        invalid.extend([0.0000009, 31_536_001, "1e309"])
+    for value in invalid:
+        with pytest.raises(ValidationError, match=field):
+            OutboxSettings.model_validate({field: value})
+    key = f"OUTBOX_{field.upper()}"
+    (tmp_path / ".env").write_text(f"{key}=\n", encoding="utf-8")
+    with pytest.raises(ValidationError, match=field):
+        Settings()
+    monkeypatch.setenv(key, "sensitive-input")
+    with pytest.raises(ValidationError, match=field) as caught:
+        Settings()
+    assert "sensitive-input" not in str(caught.value)
+
+
+def test_outbox_scheduling_bounds(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OUTBOX", raising=False)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    for base, cap in product((1e-6, 1.0, 31_536_000.0), (1e-6, 60.0, 31_536_000.0)):
+        config = OutboxSettings(base_delay=base, max_delay=cap, max_failures=100, poll_interval=base)
+        for k in range(1, config.max_failures):
+            seconds = exponential_delay(k, config.base_delay, config.max_delay)
+            assert seconds == min(base * 2 ** (k - 1), cap)
+            assert now < now + timedelta(seconds=seconds) <= now + timedelta(days=365)
+    defaults = OutboxSettings()
+    assert sum(exponential_delay(k, defaults.base_delay, defaults.max_delay) for k in range(1, 20)) == 843
 
 
 def test_section_prefixes(monkeypatch) -> None:

@@ -1,4 +1,5 @@
 import json
+import re
 from functools import lru_cache
 from ipaddress import ip_address, ip_network
 from math import frexp, isfinite, ldexp
@@ -6,7 +7,7 @@ from typing import Annotated, Literal, Self
 from urllib.parse import quote, quote_plus
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, EnvSettingsSource, NoDecode, PydanticBaseSettingsSource, SettingsConfigDict
 
 MAX_WEBHOOK_BACKOFF = 31_536_000
 MAX_RESERVED_ATTEMPTS = 2_147_483_647
@@ -59,13 +60,53 @@ class RabbitSettings(BaseSettings):
         )
 
 
-class OutboxSettings(BaseSettings):
-    model_config = _config("OUTBOX_")
+class _OutboxSourceGuard(BaseSettings):
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
 
-    poll_interval: float = 1.0
-    batch_size: int = 50
-    base_delay: float = 1.0
-    max_delay: float = 60.0
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # A parent JSON object would become constructor kwargs overriding OUTBOX_*.
+        # Inspect both source mappings before Pydantic attempts JSON decoding.
+        for source in (env_settings, dotenv_settings):
+            if isinstance(source, EnvSettingsSource) and any(key.lower() == "outbox" for key in source.env_vars):
+                raise ValueError("OUTBOX is unsupported. Use individual OUTBOX_* fields")
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
+
+
+OutboxSeconds = Annotated[float, Field(ge=0.000001, le=31_536_000, allow_inf_nan=False)]
+
+
+class OutboxSettings(_OutboxSourceGuard):
+    model_config = SettingsConfigDict(**_config("OUTBOX_"), frozen=True)
+
+    max_failures: int = Field(default=20, ge=1, le=100)
+    batch_size: int = Field(default=50, ge=1, le=2_147_483_647)
+    poll_interval: OutboxSeconds = 1.0
+    base_delay: OutboxSeconds = 1.0
+    max_delay: OutboxSeconds = 60.0
+
+    @field_validator("max_failures", "batch_size", mode="before")
+    @classmethod
+    def validate_integer(cls, value: object) -> object:
+        if type(value) is int or (isinstance(value, str) and value.isascii() and value.isdecimal()):
+            return value
+        raise ValueError("expected an integer or ASCII digits")
+
+    @field_validator("poll_interval", "base_delay", "max_delay", mode="before")
+    @classmethod
+    def validate_seconds(cls, value: object) -> object:
+        if type(value) in (int, float):
+            return value
+        if isinstance(value, str) and re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value):
+            return value
+        raise ValueError("expected decimal seconds")
 
 
 class RetrySettings(BaseSettings):
@@ -201,7 +242,7 @@ class WebhookWorkerSettings(BaseSettings):
             raise ValueError("Webhook lease must exceed the attempt deadline plus the ownership margin")
 
 
-class Settings(BaseSettings):
+class Settings(_OutboxSourceGuard):
     model_config = _config()
 
     app_name: str = "payment-processing-service"

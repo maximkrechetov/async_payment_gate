@@ -232,3 +232,41 @@ async def test_single_cleanup_failure_still_hands_off(monkeypatch):
     await handlers.handle_payment_created(event, session, cast(RabbitMessage, SimpleNamespace(headers={})))
     session.invalidate.assert_awaited_once()
     publish.assert_awaited_once_with(event, count=1, delay=2)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("event_id", None),
+        ("occurred_at", None),
+        ("attempt", True),
+        ("attempt", "1"),
+        ("attempt", 1.0),
+        ("attempt", 2),
+        ("payment_id", str(uuid4())),
+    ],
+)
+async def test_invalid_stored_event_never_sent(monkeypatch, key, value):
+    from datetime import UTC, datetime
+    from unittest.mock import AsyncMock
+
+    from app import outbox_worker as worker
+    from app.core.config import OutboxSettings
+    from app.db.models import Outbox, OutboxStatus
+
+    event = PaymentCreatedEvent(payment_id=uuid4())
+    data = event.model_dump(mode="json")
+    if value is None:
+        del data[key]
+    else:
+        data[key] = value
+    row = Outbox(payment_id=event.payment_id, payload=data, attempts=0, publication_uncertain=False)
+    publish = AsyncMock()
+    monkeypatch.setattr("app.outbox_worker.broker.publish", publish)
+    monkeypatch.setattr(worker, "exponential_delay", lambda *_: pytest.fail("unexpected delay"))
+    session = AsyncMock()
+    session.scalar.return_value = datetime.now(UTC)
+    await worker._process(session, row, OutboxSettings(max_failures=1))
+    publish.assert_not_awaited()
+    assert row.attempts == 1 and row.status == OutboxStatus.QUARANTINED
+    assert row.last_error == "invalid_event" and not row.publication_uncertain

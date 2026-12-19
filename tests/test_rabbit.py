@@ -16,8 +16,10 @@ from aio_pika.exchange import Exchange
 from faststream.exceptions import AckMessage
 from faststream.rabbit import RabbitBroker
 from faststream.rabbit.message import RabbitMessage
+from sqlalchemy import event as sa_event
 from sqlalchemy import select, text
 from sqlalchemy.exc import ArgumentError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.broker import handlers
 from app.broker.publisher import INFRA_RETRY_HEADER, PaymentEventPublisher, RetryPublicationError
@@ -809,3 +811,129 @@ async def test_relay_keeps_event_when_broker_down(rabbit, session_factory, monke
         assert row.status is OutboxStatus.PENDING
         assert row.attempts == 1
         assert row.last_error
+
+
+async def _create_relay_event(session_factory: async_sessionmaker[AsyncSession]) -> Outbox:
+    async with session_factory() as session:
+        data = PaymentCreate(amount="10.00", currency="EUR", metadata={}, webhook_url="http://receiver.test/hook")
+        result = await PaymentService(session).create(data, str(uuid4()))
+        row = await session.scalar(select(Outbox).where(Outbox.payment_id == result.payment.id))
+        assert row is not None
+        assert row.status == OutboxStatus.PENDING and row.attempts == 0
+        assert not row.publication_uncertain and row.redrive_generation == 0
+        return row
+
+
+async def _relay_state(session_factory: async_sessionmaker[AsyncSession], original: Outbox) -> Outbox:
+    async with session_factory() as observer:
+        row = await observer.get(Outbox, original.id)
+        assert row and row.payload == original.payload and row.payment_id == original.payment_id
+        assert row.routing_key == original.routing_key and row.event_type == original.event_type
+        payment = await observer.get(Payment, row.payment_id)
+        assert payment and payment.status == PaymentStatus.PENDING and payment.attempts == 0
+        assert await observer.get(WebhookDelivery, row.payment_id) is None
+        return row
+
+
+async def _observe_relay_message(queue, original: Outbox) -> None:
+    async with asyncio.timeout(8):
+        message = await queue.get(fail=False)
+        assert message is not None
+        assert not message.redelivered
+        assert message.delivery_mode == aio_pika.DeliveryMode.PERSISTENT
+        assert message.routing_key == original.routing_key == PAYMENTS_NEW_RK
+        assert message.message_id == str(original.id)
+        assert json.loads(message.body) == original.payload
+        assert original.payload["attempt"] == 1
+        await message.ack()
+        assert await queue.get(fail=False) is None
+
+
+async def test_relay_uncertain_send_redrive(rabbit, channel, session_factory, monkeypatch) -> None:
+    from app.db.models import OutboxRedrive
+    from scripts.outbox_admin import execute
+
+    async with asyncio.timeout(30), RabbitBroker(rabbit) as broker:
+        original = await _create_relay_event(session_factory)
+        monkeypatch.setattr(settings, "outbox", settings.outbox.model_copy(update={"max_failures": 1}))
+        monkeypatch.setattr("app.outbox_worker.broker", broker)
+        queue = await channel.get_queue(PAYMENTS_NEW_QUEUE.name)
+        real_publish = broker.publish
+
+        async def lose_return(*args, **kwargs):
+            await real_publish(*args, **kwargs)
+            raise ConnectionError("controlled failure after publish")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(broker, "publish", lose_return)
+            assert await publish_batch() == 1
+        await _observe_relay_message(queue, original)
+        parked = await _relay_state(session_factory, original)
+        assert parked.status == OutboxStatus.QUARANTINED and parked.attempts == 1
+        assert parked.publication_uncertain and parked.published_at is None
+        assert await publish_batch() == 0
+        request_id = uuid4()
+        args = [
+            "redrive",
+            "--outbox-id",
+            str(original.id),
+            "--generation",
+            "0",
+            "--request-id",
+            str(request_id),
+            "--reason",
+            "manual_reconciliation",
+            "--ack-possible-duplicate",
+        ]
+        assert await execute(args, session_factory) == 0
+        assert await queue.get(fail=False) is None
+        reset = await _relay_state(session_factory, original)
+        assert reset.status == OutboxStatus.PENDING and reset.attempts == 0
+        assert reset.redrive_generation == 1 and reset.publication_uncertain
+        async with session_factory() as observer:
+            receipt = await observer.get(OutboxRedrive, request_id)
+            assert receipt and receipt.publication_uncertain and receipt.failure_count == 1
+            assert receipt.outbox_id == original.id and str(receipt.event_id) == original.payload["event_id"]
+            postgres = await observer.scalar(text("SHOW server_version"))
+        assert await publish_batch() == 1
+        await _observe_relay_message(queue, original)
+        final = await _relay_state(session_factory, original)
+        assert final.status == OutboxStatus.PUBLISHED and final.published_at is not None
+        assert final.redrive_generation == 1 and final.attempts == 0 and final.publication_uncertain
+        version = (await channel.get_underlay_channel()).connection.server_properties["version"]
+        print(f"RabbitMQ {version}, PostgreSQL {postgres}, uncertainty and redrive: 2 matching fresh deliveries")
+
+
+@pytest.mark.parametrize("hook", ["after_flush_postexec", "after_commit"])
+async def test_relay_send_commit_window(rabbit, channel, session_factory, monkeypatch, hook) -> None:
+    async with asyncio.timeout(30), RabbitBroker(rabbit) as broker:
+        original = await _create_relay_event(session_factory)
+        monkeypatch.setattr("app.outbox_worker.broker", broker)
+        queue = await channel.get_queue(PAYMENTS_NEW_QUEUE.name)
+
+        def inject(*args):
+            raise RuntimeError("controlled relay transaction failure")
+
+        # Fail after the UPDATE but before COMMIT, or hide a real COMMIT from the relay.
+        with monkeypatch.context() as patch:
+            owner = session_factory()
+            sa_event.listen(owner.sync_session, hook, inject)
+            patch.setattr("app.outbox_worker.SessionFactory", lambda: owner)
+            with pytest.raises(RuntimeError, match="controlled relay transaction failure"):
+                await publish_batch()
+        await _observe_relay_message(queue, original)
+        stored = await _relay_state(session_factory, original)
+        assert stored.attempts == stored.redrive_generation == 0
+        if hook == "after_commit":
+            assert stored.status == OutboxStatus.PUBLISHED and stored.published_at is not None
+            assert await publish_batch() == 0
+            assert await queue.get(fail=False) is None
+            print("Lost commit reply: 1 delivery, no repeated send")
+        else:
+            assert stored.status == OutboxStatus.PENDING and stored.published_at is None
+            assert await publish_batch() == 1
+            await _observe_relay_message(queue, original)
+            print("Rollback after publication: 2 matching fresh deliveries")
+        final = await _relay_state(session_factory, original)
+        assert final.status == OutboxStatus.PUBLISHED and final.published_at is not None
+        assert final.attempts == final.redrive_generation == 0
