@@ -303,13 +303,13 @@ def test_webhook_migration_upgrade_and_disposable_downgrade_preserve_records(mon
         command.upgrade(config, "0002_webhook_deliveries")
         asyncio.run(verify_and_seed(dsn, "upgraded"))
         original = asyncio.run(snapshot(dsn, "claim"))
-        command.upgrade(config, "head")
+        command.upgrade(config, "0003_webhook_destination_policy")
         assert asyncio.run(snapshot(dsn)) == original
         command.downgrade(config, "0002_webhook_deliveries")
         assert asyncio.run(snapshot(dsn)) == original
         command.downgrade(config, "0001_initial")
         asyncio.run(verify_and_seed(dsn, "downgraded"))
-        command.upgrade(config, "head")
+        command.upgrade(config, "0003_webhook_destination_policy")
         asyncio.run(verify_and_seed(dsn, "upgraded"))
         asyncio.run(snapshot(dsn, "claim"))
         rejected = asyncio.run(snapshot(dsn, "reject"))

@@ -6,6 +6,7 @@ from typing import Any
 
 from sqlalchemy import (
     DOUBLE_PRECISION,
+    BigInteger,
     CheckConstraint,
     ForeignKey,
     Index,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -59,6 +61,7 @@ class WebhookOutcome(StrEnum):
 class OutboxStatus(StrEnum):
     PENDING = "pending"
     PUBLISHED = "published"
+    QUARANTINED = "quarantined"
 
 
 class Payment(Base):
@@ -171,9 +174,21 @@ class WebhookDelivery(Base):
     created_at: Mapped[datetime] = mapped_column(server_default=func.clock_timestamp())
 
 
+_OUTBOX_CODES = "('invalid_event','publish_failed','publish_unknown','limit_reached')"
+
+
 class Outbox(Base):
     __tablename__ = "outbox"
     __table_args__ = (
+        CheckConstraint("status::text IN ('pending','published','quarantined')", name="ck_outbox_outbox_status"),
+        CheckConstraint("attempts >= 0 AND redrive_generation >= 0", name="counters"),
+        CheckConstraint(
+            "(status::text = 'quarantined' AND quarantined_at IS NOT NULL AND quarantine_reason IS NOT NULL "
+            f"AND quarantine_reason IN {_OUTBOX_CODES} AND last_error IS NOT NULL AND last_error IN {_OUTBOX_CODES} "
+            "AND attempts >= 1 AND published_at IS NULL) OR "
+            "(status::text IN ('pending','published') AND quarantined_at IS NULL AND quarantine_reason IS NULL)",
+            name="quarantine",
+        ),
         Index(
             "ix_outbox_pending",
             "status",
@@ -204,3 +219,36 @@ class Outbox(Base):
 
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     published_at: Mapped[datetime | None] = mapped_column()
+    quarantined_at: Mapped[datetime | None] = mapped_column()
+    quarantine_reason: Mapped[str | None] = mapped_column(String(32))
+    redrive_generation: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"))
+    publication_uncertain: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
+
+
+class OutboxRedrive(Base):
+    """Receipt for a closed generation. Its history survives payment deletion."""
+
+    __tablename__ = "outbox_redrives"
+    __table_args__ = (
+        UniqueConstraint("outbox_id", "generation"),
+        CheckConstraint("generation >= 0 AND generation < 9223372036854775807", name="generation"),
+        CheckConstraint("failure_count >= 1", name="failures"),
+        CheckConstraint(f"quarantine_reason IN {_OUTBOX_CODES}", name="quarantine_reason"),
+        CheckConstraint(f"last_failure_code IN {_OUTBOX_CODES}", name="failure_code"),
+        CheckConstraint(
+            "reason IN ('broker_restored','configuration_corrected','manual_reconciliation')", name="reason"
+        ),
+    )
+
+    request_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    outbox_id: Mapped[uuid.UUID]
+    generation: Mapped[int] = mapped_column(BigInteger)
+    event_id: Mapped[uuid.UUID]
+    failure_count: Mapped[int]
+    quarantined_at: Mapped[datetime]
+    quarantine_reason: Mapped[str] = mapped_column(String(32))
+    last_failure_code: Mapped[str] = mapped_column(String(32))
+    publication_uncertain: Mapped[bool]
+    reason: Mapped[str] = mapped_column(String(32))
+    db_role: Mapped[str] = mapped_column(Text, server_default=text("current_user"))
+    redriven_at: Mapped[datetime] = mapped_column(server_default=func.clock_timestamp())
