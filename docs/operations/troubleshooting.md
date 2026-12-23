@@ -21,6 +21,43 @@ During rollback keep workers paused until a build enforcing [ADR-0006](../decisi
 
 Evidence: `app/api/health.py`, `app/outbox_worker.py`, `app/services/processing.py`, `app/services/webhook.py`.
 
+## Outbox publication incidents
+
+Use the row UUID and the local publisher generation when comparing observations within one relay. The publisher generation changes with connection ownership and is independent of the database redrive generation. An outbox_observation describes the publication or lifecycle phase. Only outbox_retry_committed and outbox_quarantined follow confirmed transaction completion. Always reconcile the database after interruption.
+
+| Observation | Operator action |
+|---|---|
+| no_route | Verify the payments exchange, stored key and effective queue binding. Restore the authorized binding before retry. A confirmed return records publish_failed without clearing earlier uncertainty. |
+| nack | Check queue limits and rejection policies. A second queue may have received the event. Reconcile downstream effects. |
+| unknown, unexpected_result, correlation_mismatch | Treat delivery as possible. Check transport health and locked client versions. Review any publish_unknown quarantine with manual reconciliation. |
+| retiring, closed, reconnected | A connection can recover while its publisher is being retired. Confirm that work resumes with fresh ownership after ambiguous calls. |
+| cleanup_failed or outbox_fatal | Stop restart loops. Verify termination of the affected process, old connections and outstanding DB transactions. Check configuration and broker health before a controlled restart. A second apparent close cannot prove cleanup. |
+
+Publication and cleanup have no application deadline (TD-015). A hung operation can hold a batch open. Cancellation, fatal cleanup and rollback can erase failure accounting and uncertainty for the entire uncommitted batch. Previously accepted messages may still arrive. Restart can send them again even with stable IDs. The committed budget is not a physical send limit.
+
+Drain all old relays and verify that no old publishers remain before rollout. Mixed versions can still mark unroutable messages published. Pause and repair forward on regression. Keep quarantined records parked until authorized recovery. A pending payment with a historical PUBLISHED row is insufficient evidence of loss. Investigate individual broker, consumer, gateway and payment traces under authorized access. No automatic replay or PUBLISHED redrive is supported.
+
+### Incident recovery sequence
+
+1. Classify the observed failure using the table above.
+2. Correlate safe diagnostics with the row and publisher generation. Check commit evidence separately.
+3. Verify the exchange, effective bindings and alternate exchange policies.
+4. Restore the required route or dependency. Resolve any failed cleanup before restarting.
+5. Inspect PENDING and QUARANTINED inventory, including age, due time and failure counts.
+6. Allow eligible PENDING rows to retry through the relay.
+7. Use the existing authorized procedure below only for eligible quarantined rows. Complete required reconciliation before redrive.
+8. Account for duplicate effects even if the latest observation was a confirmed return.
+9. Verify durable state, generation and any receipt from a fresh read. Verify downstream processing independently.
+10. Escalate unresolved historical or cleanup ambiguity to the maintainer. Preserve evidence and suspend affected recovery.
+
+### ADR-0010 rollout and rollback
+
+Stop old workers from taking new batches, drain active batches and reconcile unresolved sends against durable state and downstream evidence. Verify that old publishers have terminated. Check exchange bindings, alternate exchange policies and authorized recovery access. This change requires no migration on the ADR-0009 schema.
+
+Start one corrected relay. Verify a healthy routed publication and its committed state. Monitor pending age, failure categories and quarantine inventory before scaling corrected workers. Mixed old and new workers are unsafe.
+
+On regression stop affected relays, preserve database state, quarantine, audit history and evidence, investigate and repair forward. Returning to the previous relay restores the false-success path.
+
 ## Outbox recovery (ADR-0009)
 
 Only trusted administrators with authorized shell and database access may use the CLI. Verify the target database, disable SQL echo and verbose payload logging, and use an approved maintenance environment. DB current_user may be shared. It identifies the effective database role. The CLI has no personal identity verification, public endpoint, scheduler or broker publication path.
