@@ -2,6 +2,16 @@
 
 All three exchanges are durable direct exchanges; queues are durable.
 
+### Outbox publication
+
+The relay owns a FastStream RabbitBroker per worker, separate from the consumer and the TD-001 retry publisher. Standalone batches get independent owners. A single task uses each owner sequentially. Every send carries the persisted route and row UUID as message ID. The locked client associates the invocation with a channel-local future. An ACK alone has no message ID. Reusing an ID is safe only while the prior disposition is settled or the previous owner has been retired.
+
+On a mandatory return the client resolves that future first and reserves the old delivery tag for the trailing confirmation. The relay checks the actual returned frame, code 312, ID, exchange and key. That result wins even if a publisher ACK follows. A NACK can accompany partial delivery. On ambiguous outcomes or observed reconnect the relay discards the whole broker before admitting another send. Reconnection cannot supply missing confirmation evidence. An unverified close stops the relay. See [ADR-0010](../decisions/ADR-0010-confirmed-outbox-publication-outcomes.md).
+
+Under the verified client mapping and RabbitMQ ordering, a positive correlated ACK with mandatory return handling supports routing to at least one queue. In the declared topology only payments.new matches the initial key. Additional bindings and alternate exchanges can route elsewhere. No confirmation proves consumer acknowledgement, business completion or exactly-once delivery. A client that silently loses an unmatched return can violate the correlation assumption. Requalify the client when upgrading.
+
+### Declared routes
+
 | Exchange | Routing key | Queue | Dead-letter destination |
 |---|---|---|---|
 | payments | payments.new | payments.new | payments.dlx / payments.dead |

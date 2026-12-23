@@ -6,7 +6,10 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import aio_pika
 import pytest
+from faststream.rabbit import RabbitBroker
+from pamqp.commands import Basic
 from sqlalchemy import delete, event, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
@@ -49,9 +52,24 @@ async def make_due(factory, original) -> None:
             row.available_at = datetime(2000, 1, 1, tzinfo=UTC)
 
 
+class BrokerStub:
+    def __init__(self, publish: Any) -> None:
+        self.publish = publish
+        self.is_closed = False
+
+    async def connect(self):
+        return self
+
+    async def close(self) -> None:
+        self.is_closed = True
+
+    async def stop(self):
+        await self.close()
+
+
 def configure(monkeypatch, n, publish) -> None:
     monkeypatch.setattr(settings, "outbox", OutboxSettings(_env_file=None, max_failures=n))
-    monkeypatch.setattr("app.outbox_worker.broker.publish", publish)
+    monkeypatch.setattr(relay._Generation, "broker_factory", lambda *a, **kw: BrokerStub(publish))
 
 
 @pytest.mark.parametrize("n", [1, 20, 100])
@@ -65,6 +83,7 @@ async def test_committed_failure_limit(session_factory, monkeypatch, n):
             seen.append((kwargs["message_id"], event.model_dump(mode="json")))
             if kwargs["message_id"] == str(poison.id):
                 raise ConnectionError("controlled failure")
+            return Basic.Ack(delivery_tag=1)
 
         configure(monkeypatch, n, publish)
         for k in range(1, n + 1):
@@ -112,6 +131,8 @@ async def test_exhausted_legacy(session_factory, monkeypatch, c, year):
     parked = await read_row(session_factory, row)
     assert parked.status == OutboxStatus.QUARANTINED
     assert parked.attempts == c and parked.quarantine_reason == "limit_reached"
+    assert parked.available_at == datetime(year, 1, 1, tzinfo=UTC) and parked.published_at is None
+    assert parked.last_error == "limit_reached" and not parked.publication_uncertain
     configure(monkeypatch, 100, publish)
     assert await relay.publish_batch() == 0
     publish.assert_not_awaited()
@@ -120,8 +141,10 @@ async def test_exhausted_legacy(session_factory, monkeypatch, c, year):
 async def test_configuration_change_and_success(session_factory, monkeypatch):
     earlier, later = await create_row(session_factory), await create_row(session_factory)
     await seed(session_factory, earlier, attempts=19)
-    await seed(session_factory, later, attempts=19, available_at=datetime(2099, 1, 1, tzinfo=UTC))
-    publish = AsyncMock()
+    await seed(
+        session_factory, later, attempts=19, available_at=datetime(2099, 1, 1, tzinfo=UTC), last_error="publish_failed"
+    )
+    publish = AsyncMock(return_value=Basic.Ack(delivery_tag=1))
     configure(monkeypatch, 20, publish)
     assert await relay.publish_batch() == 1
     publish.assert_awaited_once()
@@ -130,7 +153,9 @@ async def test_configuration_change_and_success(session_factory, monkeypatch):
     assert published.published_at and not published.last_error
     configure(monkeypatch, 19, publish)
     assert await relay.publish_batch() == 1
-    assert (await read_row(session_factory, later)).status == OutboxStatus.QUARANTINED
+    exhausted = await read_row(session_factory, later)
+    assert exhausted.status == OutboxStatus.QUARANTINED
+    assert exhausted.last_error == "publish_failed" and exhausted.quarantine_reason == "limit_reached"
     assert (await read_row(session_factory, earlier)).published_at == published.published_at
     publish.assert_awaited_once()
     control = await create_row(session_factory)
@@ -194,6 +219,7 @@ async def test_relay_contention(session_factory, monkeypatch, cancel):
             entered.set()
             await release.wait()
             raise ConnectionError
+        return Basic.Ack(delivery_tag=1)
 
     configure(monkeypatch, 2, publish)
     monkeypatch.setattr(settings, "outbox", OutboxSettings(_env_file=None, max_failures=2, batch_size=1))
@@ -414,7 +440,7 @@ async def test_redrive_contention(session_factory, monkeypatch, same_token):
             results = await asyncio.gather(*tasks)
         assert results == [0, 0 if same_token else 2]
         assert (await read_row(f, row)).redrive_generation == 1
-        publish = AsyncMock()
+        publish = AsyncMock(return_value=Basic.Ack(delivery_tag=1))
         configure(monkeypatch, 1, publish)
         assert await relay.publish_batch() == 1
         publish.assert_awaited_once()
@@ -479,7 +505,7 @@ async def test_ineligible_redrive(session_factory, monkeypatch):
 
 async def test_cancel_between_lock_and_publish(session_factory, monkeypatch):
     row = await create_row(session_factory)
-    publish = AsyncMock()
+    publish = AsyncMock(return_value=Basic.Ack(delivery_tag=1))
     configure(monkeypatch, 1, publish)
     locked = asyncio.Event()
     real = OutboxRepository.lock_pending
@@ -551,3 +577,318 @@ async def test_phase_and_sticky_unknown_within_generation(session_factory, monke
     last = await read_row(session_factory, row)
     assert last.attempts == 2 and last.publication_uncertain and last.quarantine_reason == "invalid_event"
     publish.assert_awaited_once()
+
+
+@pytest.mark.parametrize("release_mode", ["parallel", "batch", "rollback"])
+async def test_relay_neighbor_routing(session_factory, rabbit, monkeypatch, release_mode):
+    from app.broker.topology import PAYMENTS_NEW_RK
+
+    f = session_factory
+    parallel = release_mode == "parallel"
+    monkeypatch.setattr(
+        settings, "outbox", OutboxSettings(_env_file=None, max_failures=2, batch_size=1 if parallel else 2)
+    )
+    first, second = await create_row(f), await create_row(f)
+    await seed(f, first, routing_key="unbound", attempts=1, created_at=datetime(2000, 1, 1, tzinfo=UTC))
+    first.routing_key = "unbound"
+    calls = []
+    entered, release = asyncio.Event(), asyncio.Event()
+    real = RabbitBroker.publish
+
+    async def observe(broker, event, **kwargs):
+        calls.append((broker, kwargs["message_id"]))
+        if parallel and kwargs["message_id"] == str(first.id):
+            entered.set()
+            await release.wait()
+        return await real(broker, event, **kwargs)
+
+    monkeypatch.setattr(RabbitBroker, "publish", observe)
+    async with asyncio.timeout(30), await aio_pika.connect(rabbit) as conn:
+        queue = await (await conn.channel()).get_queue(PAYMENTS_NEW_RK)
+        if parallel:
+            task = asyncio.create_task(relay.publish_batch())
+            try:
+                await entered.wait()
+                assert await relay.publish_batch() == 1
+                assert not task.done()
+                assert (await read_row(f, first)).attempts == 1
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+            assert task.result() == 1
+        elif release_mode == "rollback":
+
+            def abort(session):
+                raise RuntimeError("batch abort")
+
+            event.listen(Session, "before_commit", abort, once=True)
+            try:
+                with pytest.raises(RuntimeError, match="batch abort"):
+                    await relay.publish_batch()
+            finally:
+                event.remove(Session, "before_commit", abort)
+        else:
+            assert await relay.publish_batch() == 2
+        assert [mid for _, mid in calls] == [str(first.id), str(second.id)]
+        assert (calls[0][0] is not calls[1][0]) == parallel
+        await check_delivery(queue, second)
+        a, b = await read_row(f, first), await read_row(f, second)
+        assert not a.publication_uncertain and not b.publication_uncertain and b.attempts == 0
+        if release_mode == "rollback":
+            assert a.status == b.status == OutboxStatus.PENDING
+            assert a.attempts == 1 and a.last_error is None and b.published_at is None
+        else:
+            assert a.status == OutboxStatus.QUARANTINED and a.attempts == 2 and a.quarantine_reason == "publish_failed"
+            assert b.status == OutboxStatus.PUBLISHED and b.published_at
+        print(
+            f"neighbor {release_mode} calls=2 delivered=1 first={a.status.value}/{a.attempts} second={b.status.value}/0"
+        )
+
+
+async def check_delivery(queue, row) -> None:
+    message = await queue.get(timeout=3)
+    assert message.message_id == str(row.id) and json.loads(message.body) == row.payload
+    await message.ack()
+    assert await queue.get(fail=False, timeout=3) is None
+
+
+async def test_relay_preserves_historical_publication(session_factory, monkeypatch, capsys, engine):
+    f = session_factory
+
+    async def snapshot() -> Any:
+        async with f() as s:
+            return (await s.execute(text("select * from outbox where id=:id"), {"id": published.id})).one()
+
+    async with asyncio.timeout(20):
+        published = await create_row(f)
+        await seed(f, published, status=OutboxStatus.PUBLISHED, published_at=datetime.now(UTC))
+        before = await snapshot()
+        # Audit history intentionally survives the fixture's payment/outbox reset.
+        async with f() as s:
+            receipts = set(await s.scalars(select(OutboxRedrive.request_id)))
+        parked = await park(f, monkeypatch)
+        pending = await create_row(f)
+        await engine.dispose()
+        publish = AsyncMock(return_value=Basic.Ack(delivery_tag=1))
+        configure(monkeypatch, 1, publish)
+        assert await execute(["count"], f) == 0
+        assert json.loads(capsys.readouterr().out) == {"count": 1}
+        assert await execute(["list"], f) == 0
+        assert [e["outbox_id"] for e in json.loads(capsys.readouterr().out)] == [str(parked.id)]
+        assert await execute(command(published), f) == 2
+        publish.assert_not_awaited()
+        assert await relay.publish_batch() == 1
+        publish.assert_awaited_once()
+        assert publish.await_args and publish.await_args.kwargs["message_id"] == str(pending.id)
+        assert await snapshot() == before
+        assert (await read_row(f, published)).status == OutboxStatus.PUBLISHED
+        assert (await read_row(f, parked)).status == OutboxStatus.QUARANTINED
+        assert (await read_row(f, pending)).status == OutboxStatus.PUBLISHED
+        async with f() as s:
+            assert set(await s.scalars(select(OutboxRedrive.request_id))) == receipts
+        print("historical PUBLISHED unchanged, CLI sends=0 new receipts=0 selected=1")
+
+
+@pytest.mark.parametrize("mode", ["pre_send", "opaque", "invalid"])
+async def test_relay_origin_before_admission(session_factory, monkeypatch, mode):
+    f = session_factory
+    row = await create_row(f)
+    publish = AsyncMock(side_effect=ConnectionError("synthetic"))
+    configure(monkeypatch, 2, publish)
+    if mode == "pre_send":
+        monkeypatch.setattr(relay._Generation, "broker_factory", Mock(side_effect=ConnectionError("synthetic")))
+    elif mode == "invalid":
+        row.payload = {**row.payload, "payment_id": str(uuid4())}
+        await seed(f, row, payload=row.payload)
+    async with asyncio.timeout(10):
+        assert await relay.publish_batch() == 1
+        result = await read_row(f, row)
+        assert result.status == OutboxStatus.PENDING and result.attempts == 1 and result.published_at is None
+        assert (
+            result.last_error
+            == {"pre_send": "publish_failed", "opaque": "publish_unknown", "invalid": "invalid_event"}[mode]
+        )
+        assert result.publication_uncertain == (mode == "opaque")
+        assert publish.await_count == int(mode == "opaque")
+        print(f"origin {mode} injected calls={publish.await_count} pending/1 uncertain={result.publication_uncertain}")
+
+
+@pytest.mark.parametrize("misleading", ["closed", "second_success", "second_failure"])
+async def test_relay_fatal_close_stops_polling(session_factory, monkeypatch, caplog, misleading):
+    f = session_factory
+    rows = [await create_row(f) for _ in range(2)]
+    monkeypatch.setattr(settings, "outbox", OutboxSettings(_env_file=None, max_failures=1))
+    publish = AsyncMock(side_effect=ConnectionError("synthetic"))
+
+    class BadClose(BrokerStub):
+        attempts = 0
+
+        async def close(self) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                self.is_closed = misleading == "closed"
+                raise ConnectionError("synthetic")
+            if misleading == "second_failure":
+                raise ConnectionError("synthetic")
+            self.is_closed = True
+
+    broker = BadClose(publish)
+    factory = Mock(return_value=broker)
+    monkeypatch.setattr(relay._Generation, "broker_factory", factory)
+    monkeypatch.setattr(relay.logger, "disabled", False)
+    async with asyncio.timeout(10):
+        with pytest.raises(relay.CleanupError):
+            await relay.run(asyncio.Event())
+        factory.assert_called_once()
+        publish.assert_awaited_once()
+        assert broker.attempts >= 1
+        if misleading != "closed":
+            assert broker.attempts == 2
+        assert broker.is_closed == (misleading != "second_failure")
+        assert "outbox_quarantined" not in caplog.text and "synthetic" not in caplog.text
+        assert "cleanup_failed" in caplog.text
+        for row in rows:
+            await assert_rolled_back(f, row)
+        print(f"fatal close injected {misleading} close_calls={broker.attempts} publishes=1 pending/0 x2")
+
+
+async def assert_rolled_back(f, row) -> None:
+    state = await read_row(f, row)
+    assert state.status == OutboxStatus.PENDING and state.attempts == 0
+    assert not state.publication_uncertain and state.last_error is None and state.published_at is None
+    assert state.quarantined_at is None and state.available_at == row.available_at
+
+
+@pytest.mark.parametrize("phase", ["startup", "publish", "retirement", "no_reply"])
+async def test_cancel_during_blocked_retirement(session_factory, rabbit, monkeypatch, phase):
+    from app.broker.topology import PAYMENTS_NEW_RK
+
+    f = session_factory
+    row = await create_row(f)
+    entered, closing, release, rolled_back = [asyncio.Event() for _ in range(4)]
+    session_exit = AsyncSession.__aexit__
+    cleanup_tasks = []
+    sends = []
+
+    async def signal_exit(self, *args):
+        await session_exit(self, *args)
+        rolled_back.set()
+
+    class GatedBroker(RabbitBroker):
+        async def connect(self):
+            conn = await super().connect()
+            if phase == "startup":
+                entered.set()
+                await asyncio.Event().wait()
+            return conn
+
+        async def publish(self, *a, **kw):
+            sends.append(kw["message_id"])
+            if phase == "retirement":
+                raise ConnectionError
+            if phase == "no_reply":
+                entered.set()
+                await asyncio.Future()
+            result = await super().publish(*a, **kw)
+            entered.set()
+            await asyncio.Event().wait()
+            return result
+
+        async def stop(self, *a, **kw):
+            current = asyncio.current_task()
+            assert current
+            cleanup_tasks.append(current)
+            closing.set()
+            await release.wait()
+            await super().stop(*a, **kw)
+
+    monkeypatch.setattr(relay._Generation, "broker_factory", GatedBroker)
+    monkeypatch.setattr(AsyncSession, "__aexit__", signal_exit)
+    async with asyncio.timeout(30), await aio_pika.connect(rabbit) as conn:
+        queue = await (await conn.channel()).get_queue(PAYMENTS_NEW_RK)
+        task = asyncio.create_task(relay.run(asyncio.Event()))
+        try:
+            if phase == "retirement":
+                await closing.wait()
+            else:
+                await entered.wait()
+            if phase == "no_reply":
+                assert not task.done() and len(sends) == 1
+                await assert_rolled_back(f, row)
+                assert await queue.get(fail=False, timeout=3) is None
+            task.cancel()
+            await closing.wait()
+            await rolled_back.wait()
+            async with f.begin() as s:
+                assert await s.get(Outbox, row.id, with_for_update={"nowait": True})
+            if phase == "publish":
+                await check_delivery(queue, row)
+            else:
+                assert await queue.get(fail=False, timeout=3) is None
+            for _ in range(2):
+                task.cancel()
+                barrier = asyncio.Event()
+                asyncio.get_running_loop().call_soon(barrier.set)
+                await barrier.wait()
+                assert not task.done()
+                assert len(cleanup_tasks) == 1 and not cleanup_tasks[0].done()
+        finally:
+            release.set()
+            if not task.cancelling():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled() and all(t.done() and not t.cancelled() for t in cleanup_tasks)
+        assert sends == ([] if phase == "startup" else [str(row.id)])
+        await assert_rolled_back(f, row)
+        print(f"cancel {phase} calls={len(sends)} delivered={int(phase == 'publish')} lock released, cleanup joined P0")
+
+
+@pytest.mark.parametrize("mode", ["partial", "verified"])
+async def test_relay_failed_replacement_rolls_back_batch(session_factory, rabbit, monkeypatch, mode):
+    from app.broker.topology import PAYMENTS_NEW_RK
+
+    f = session_factory
+    rows = [await create_row(f) for _ in range(3)]
+    for i, row in enumerate(rows):
+        await seed(f, row, created_at=datetime(2000 + i, 1, 1, tzinfo=UTC))
+    generations: list[RabbitBroker] = []
+    calls = []
+
+    class FaultBroker(RabbitBroker):
+        def __init__(self, *args, **kwargs):
+            if generations and mode == "verified":
+                raise ConnectionError
+            super().__init__(*args, **kwargs)
+            generations.append(self)
+
+        async def connect(self):
+            conn = await super().connect()
+            if len(generations) > 1:
+                raise ConnectionError
+            return conn
+
+        async def publish(self, *a, **kw):
+            calls.append(kw["message_id"])
+            if len(calls) > 1:
+                raise ConnectionError
+            return await super().publish(*a, **kw)
+
+    monkeypatch.setattr(relay._Generation, "broker_factory", FaultBroker)
+    async with asyncio.timeout(30), await aio_pika.connect(rabbit) as conn:
+        queue = await (await conn.channel()).get_queue(PAYMENTS_NEW_RK)
+        if mode == "partial":
+            with pytest.raises(relay.CleanupError):
+                await relay.run(asyncio.Event())
+            assert len(generations) == 2
+            for row in rows:
+                await assert_rolled_back(f, row)
+        else:
+            assert await relay.publish_batch() == 3
+            a, b, c = [await read_row(f, row) for row in rows]
+            assert a.status == OutboxStatus.PUBLISHED and a.attempts == 0 and a.published_at
+            assert b.status == c.status == OutboxStatus.PENDING and b.attempts == c.attempts == 1
+            assert b.last_error == "publish_unknown" and b.publication_uncertain
+            assert c.last_error == "publish_failed" and not c.publication_uncertain
+        await check_delivery(queue, rows[0])
+        assert calls == [str(row.id) for row in rows[:2]]
+        print(f"replacement {mode}: injected after actual ACK, calls=2 delivered=1 rolled_back={mode == 'partial'}")
